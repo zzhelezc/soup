@@ -258,8 +258,14 @@ The tests need a Mac with Metal and Core ML.
 
 ## Using it from ream
 
-`soup develop` is built to be called by another program. It takes paths in and
-writes paths out, prints each output path on stdout and sends its report to
-stderr. It exits non-zero if any frame failed. A ream plugin can call it as a
-subprocess on an exported image or a placed RAW file and load the print back.
-Developing several files in one call keeps the Neural Engine models loaded.
+ream has a soup plugin (`src/ream/plugins/soup.py` in ream). `⌥⌘F` opens it,
+and right-clicking an image shows a **film** fold. It develops the selected
+images in place, or RAW files from disk onto the canvas. It runs this program
+in the background and finds it on the PATH, in `~/.cargo/bin` or at
+`REAM_SOUP`, so reinstall soup with `cargo install --path .` after changing
+it.
+
+`soup develop` is built to be called this way. It takes paths in and writes
+paths out, prints each output path on stdout and sends its report to stderr.
+It exits non-zero if any frame failed. Developing several files in one call
+keeps the Neural Engine models loaded.
