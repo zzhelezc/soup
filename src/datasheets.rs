@@ -9,7 +9,7 @@
 //! the films themselves.
 
 use crate::spectral::Lobe;
-use crate::stock::{Adjacency, Halation, Kind};
+use crate::stock::{Adjacency, Halation, Kind, Mask};
 
 pub struct Datasheet {
     /// The name used on the command line.
@@ -44,6 +44,9 @@ pub struct Datasheet {
     pub dye_crosstalk: [[f32; 3]; 3],
     /// Density of base, fog and orange mask in each scanner channel.
     pub base_density: [f32; 3],
+    /// Whether the couplers are coloured to mask the dyes. The paper print
+    /// builds the negative's spectral density from it.
+    pub mask: Mask,
 }
 
 pub struct LayerSheet {
@@ -427,6 +430,7 @@ const PORTRA_160: Datasheet = Datasheet {
     scan_spread_um: 3.8,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.22, 0.64, 0.85],
+    mask: Mask::Orange,
 };
 
 /// Kodak E-4050 (2016). RMS estimated from PGI 37.
@@ -449,6 +453,7 @@ const PORTRA_400: Datasheet = Datasheet {
     scan_spread_um: 4.0,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.22, 0.65, 0.87],
+    mask: Mask::Orange,
 };
 
 /// Kodak E-4040 (2016). RMS estimated from PGI 48.
@@ -471,6 +476,7 @@ const PORTRA_800: Datasheet = Datasheet {
     scan_spread_um: 4.2,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.31, 0.71, 1.02],
+    mask: Mask::Orange,
 };
 
 /// Kodak E-4046 (2016). RMS estimated from PGI under 25.
@@ -493,6 +499,7 @@ const EKTAR_100: Datasheet = Datasheet {
     scan_spread_um: 4.3,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.21, 0.64, 0.85],
+    mask: Mask::Orange,
 };
 
 /// Kodak E-7022 (2016). No MTF published. RMS estimated from PGI 44.
@@ -515,6 +522,7 @@ const GOLD_200: Datasheet = Datasheet {
     scan_spread_um: 4.5,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.25, 0.66, 0.96],
+    mask: Mask::Orange,
 };
 
 /// Kodak E-7023 (2016). No MTF published. RMS estimated from PGI 46.
@@ -537,6 +545,7 @@ const ULTRAMAX_400: Datasheet = Datasheet {
     scan_spread_um: 4.5,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.29, 0.69, 0.98],
+    mask: Mask::Orange,
 };
 
 // Kodak Vision3 motion picture negatives, rem-jet intact ----------------------
@@ -560,6 +569,7 @@ const VISION3_50D: Datasheet = Datasheet {
     scan_spread_um: 4.9,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.17, 0.58, 0.85],
+    mask: Mask::Orange,
 };
 const VISION3_50D_LAYERS: &[LayerSheet] = &[
     red(0.485, 4.6, &[lobe(636.0, 55.0, 1.0)]),
@@ -583,6 +593,7 @@ const VISION3_250D: Datasheet = Datasheet {
     scan_spread_um: 4.4,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.18, 0.58, 0.84],
+    mask: Mask::Orange,
 };
 const VISION3_250D_LAYERS: &[LayerSheet] = &[
     red(0.48, 5.4, &[lobe(640.0, 55.0, 1.0)]),
@@ -610,6 +621,7 @@ const VISION3_200T: Datasheet = Datasheet {
     scan_spread_um: 4.2,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.18, 0.58, 0.85],
+    mask: Mask::Orange,
 };
 
 /// Kodak H-1-5219 (2015).
@@ -628,6 +640,7 @@ const VISION3_500T: Datasheet = Datasheet {
     scan_spread_um: 4.3,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.19, 0.59, 0.84],
+    mask: Mask::Orange,
 };
 const VISION3_500T_LAYERS: &[LayerSheet] = &[
     red(0.475, 6.5, &[lobe(634.0, 67.0, 1.0)]),
@@ -689,6 +702,7 @@ const FUJICOLOR_C200: Datasheet = Datasheet {
     scan_spread_um: 4.0,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.13, 0.43, 0.73],
+    mask: Mask::Orange,
 };
 
 /// Fujifilm AF3-0217E, the current three-layer version.
@@ -711,6 +725,7 @@ const SUPERIA_400: Datasheet = Datasheet {
     scan_spread_um: 4.1,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.13, 0.45, 0.73],
+    mask: Mask::Orange,
 };
 
 /// Fujifilm 163AR109A (Japanese). RMS 3 published.
@@ -733,6 +748,7 @@ const PRO_160NS: Datasheet = Datasheet {
     scan_spread_um: 3.5,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.27, 0.82, 0.92],
+    mask: Mask::Orange,
 };
 
 /// Fujifilm AF3-176E (discontinued film). RMS 4 published.
@@ -755,6 +771,7 @@ const PRO_400H: Datasheet = Datasheet {
     scan_spread_um: 4.5,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.17, 0.70, 0.95],
+    mask: Mask::Orange,
 };
 
 /// Fujifilm AF3-145E (discontinued film). RMS 7 published.
@@ -777,6 +794,7 @@ const SUPERIA_1600: Datasheet = Datasheet {
     scan_spread_um: 4.5,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.17, 0.36, 0.75],
+    mask: Mask::Orange,
 };
 
 /// Harman Technical Information (Sep 2024). Speed, the lack of masking
@@ -804,6 +822,7 @@ const PHOENIX_200: Datasheet = Datasheet {
     scan_spread_um: 5.5,
     dye_crosstalk: UNMASKED_CROSSTALK,
     base_density: [0.45, 0.90, 0.50],
+    mask: Mask::Absent,
 };
 
 // Black and white -------------------------------------------------------------
@@ -838,6 +857,7 @@ const TRI_X_400: Datasheet = Datasheet {
     scan_spread_um: 4.1,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.27, 0.27, 0.27],
+    mask: Mask::Absent,
 };
 
 /// Kodak F-4016 (2018). RMS 8, CI about 0.57 at the standard D-76 time.
@@ -864,6 +884,7 @@ const TMAX_100: Datasheet = Datasheet {
     scan_spread_um: 3.2,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.22, 0.22, 0.22],
+    mask: Mask::Absent,
 };
 
 /// Kodak F-4043 (2016). RMS 10, CI about 0.59.
@@ -890,6 +911,7 @@ const TMAX_400: Datasheet = Datasheet {
     scan_spread_um: 3.5,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.22, 0.22, 0.22],
+    mask: Mask::Absent,
 };
 
 /// Kodak F-4001 (2019). ISO 800 in D-76, sold for EI 3200 with longer
@@ -917,6 +939,7 @@ const TMAX_P3200: Datasheet = Datasheet {
     scan_spread_um: 3.9,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.35, 0.35, 0.35],
+    mask: Mask::Absent,
 };
 
 /// Kodak H-1-5222 (2015). EI 250 daylight, gamma 0.65 in D-96, RMS 14.
@@ -943,6 +966,7 @@ const DOUBLE_X: Datasheet = Datasheet {
     scan_spread_um: 4.5,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.23, 0.23, 0.23],
+    mask: Mask::Absent,
 };
 
 /// Harman/Ilford sheet (Nov 2018). Granularity and contrast not
@@ -970,6 +994,7 @@ const HP5_PLUS: Datasheet = Datasheet {
     scan_spread_um: 4.1,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.15, 0.15, 0.15],
+    mask: Mask::Absent,
 };
 
 /// Harman/Ilford sheet (Nov 2018). RMS 11 and G-bar 0.62 are estimates.
@@ -996,6 +1021,7 @@ const FP4_PLUS: Datasheet = Datasheet {
     scan_spread_um: 3.6,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.15, 0.15, 0.15],
+    mask: Mask::Absent,
 };
 
 /// Harman/Ilford sheet (Dec 2018). RMS 6 and G-bar 0.68 are estimates; the
@@ -1023,6 +1049,7 @@ const PAN_F_PLUS: Datasheet = Datasheet {
     scan_spread_um: 3.2,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.12, 0.12, 0.12],
+    mask: Mask::Absent,
 };
 
 /// Harman/Ilford sheet (Nov 2018). RMS 8 and G-bar 0.62 are estimates.
@@ -1049,6 +1076,7 @@ const DELTA_100: Datasheet = Datasheet {
     scan_spread_um: 3.3,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.12, 0.12, 0.12],
+    mask: Mask::Absent,
 };
 
 /// Harman/Ilford sheet (Nov 2018). G-bar 0.62 published; RMS 11 is an
@@ -1076,6 +1104,7 @@ const DELTA_400: Datasheet = Datasheet {
     scan_spread_um: 3.6,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.30, 0.30, 0.30],
+    mask: Mask::Absent,
 };
 
 /// Harman/Ilford sheet (Nov 2018). ISO 1000, designed for EI 3200 with
@@ -1103,6 +1132,7 @@ const DELTA_3200: Datasheet = Datasheet {
     scan_spread_um: 4.1,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.30, 0.30, 0.30],
+    mask: Mask::Absent,
 };
 
 /// Foma sheet (05/22). RMS 13.5 published (aperture not stated); gamma
@@ -1130,6 +1160,7 @@ const FOMAPAN_100: Datasheet = Datasheet {
     scan_spread_um: 3.75,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.20, 0.20, 0.20],
+    mask: Mask::Absent,
 };
 
 /// Foma sheet (04/23). RMS 17.5 published; gamma 0.65 is an estimate (the
@@ -1158,6 +1189,7 @@ const FOMAPAN_400: Datasheet = Datasheet {
     scan_spread_um: 4.1,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.22, 0.22, 0.22],
+    mask: Mask::Absent,
 };
 
 // soup's own invented stocks ---------------------------------------------------
@@ -1183,6 +1215,7 @@ const SODIUM_500T: Datasheet = Datasheet {
     scan_spread_um: 7.0,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.22, 0.55, 0.78],
+    mask: Mask::Orange,
 };
 
 /// A daylight portrait-style stock.
@@ -1205,6 +1238,7 @@ const MEADOW_200: Datasheet = Datasheet {
     scan_spread_um: 5.5,
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.20, 0.52, 0.74],
+    mask: Mask::Orange,
 };
 
 /// A conventional panchromatic black-and-white stock.
@@ -1231,4 +1265,5 @@ const SLATE_400: Datasheet = Datasheet {
     scan_spread_um: 3.0,
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.18, 0.18, 0.18],
+    mask: Mask::Absent,
 };

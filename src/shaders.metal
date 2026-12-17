@@ -443,6 +443,61 @@ kernel void scan(
 // ---------------------------------------------------------------------------
 // The negative itself
 
+// These match SAMPLES in print.rs.
+constant uint PRINT_SAMPLES = 36;
+
+struct PrintParams {
+    uint width;
+    uint height;
+    float dye_density[3][PRINT_SAMPLES];
+    float base_density[PRINT_SAMPLES];
+    float exposure_weight[3][PRINT_SAMPLES];
+    float paper_midpoint[3];
+    float paper_slope;
+    float paper_range[3];
+    float paper_dye[3][PRINT_SAMPLES];
+    float view_weight[3][PRINT_SAMPLES];
+};
+
+// Prints the negative onto colour paper and looks at the print, one
+// wavelength at a time. print.rs explains the tables.
+kernel void paper_print(
+    device const float *density [[buffer(0)]],
+    device float4 *output [[buffer(1)]],
+    constant PrintParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) {
+        return;
+    }
+    uint index = gid.y * p.width + gid.x;
+    uint plane = p.width * p.height;
+    float3 dye = float3(density[index], density[plane + index], density[2 * plane + index]);
+
+    // The printer's light through the negative, as each paper layer sees
+    // it.
+    float3 exposure = float3(0.0);
+    for (uint i = 0; i < PRINT_SAMPLES; i++) {
+        float3 unit = float3(p.dye_density[0][i], p.dye_density[1][i], p.dye_density[2][i]);
+        float transmitted = exp10(-(dot(dye, unit) + p.base_density[i]));
+        exposure += transmitted * float3(p.exposure_weight[0][i], p.exposure_weight[1][i], p.exposure_weight[2][i]);
+    }
+    float3 log_exposure = log10(max(exposure, float3(1e-12)));
+    float3 midpoint = float3(p.paper_midpoint[0], p.paper_midpoint[1], p.paper_midpoint[2]);
+    float3 range = float3(p.paper_range[0], p.paper_range[1], p.paper_range[2]);
+    float3 paper = range / (1.0 + exp(-p.paper_slope * (log_exposure - midpoint)));
+
+    // The print's reflectance under the viewing light, as sRGB.
+    float3 rgb = float3(0.0);
+    for (uint i = 0; i < PRINT_SAMPLES; i++) {
+        float3 unit = float3(p.paper_dye[0][i], p.paper_dye[1][i], p.paper_dye[2][i]);
+        float reflected = exp10(-dot(paper, unit));
+        rgb += reflected * float3(p.view_weight[0][i], p.view_weight[1][i], p.view_weight[2][i]);
+    }
+
+    output[index] = float4(srgb_encode(rgb.r), srgb_encode(rgb.g), srgb_encode(rgb.b), 1.0);
+}
+
 struct NegativeParams {
     uint width;
     uint height;

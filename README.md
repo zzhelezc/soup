@@ -4,8 +4,8 @@ Develops photographs on simulated film, down to the silver halide crystals.
 
 soup reads a RAW file and simulates the whole process of a film camera: light
 exposing three colour records of crystals, light bouncing off the film base
-(halation), development in a developer that runs out locally, dye clouds, and a
-lab scanner reading the negative. Grain, latitude, highlight roll-off and the
+(halation), development in a developer that runs out locally, dye clouds, and
+the negative printed onto colour paper, wavelength by wavelength. Grain, latitude, highlight roll-off and the
 colour of the light are not presets. They come out of the process, and each of
 its 32 real film stocks is calibrated to its manufacturer's published
 datasheet.
@@ -30,6 +30,14 @@ Nothing else is needed: no Xcode, no Python. soup writes its Core ML models
 itself and compiles them with the Core ML that ships with macOS. Compiled
 models are cached in `~/Library/Caches/soup/models`.
 
+### Versions
+
+soup follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html),
+and [CHANGELOG.md](CHANGELOG.md) lists what changed in each version. The
+version lives in `Cargo.toml` alone; `soup --version` prints it. To release,
+add the changes under a new heading in the changelog, set `version` in
+`Cargo.toml`, and run `cargo install --path .`.
+
 ## Use
 
 ```bash
@@ -47,7 +55,7 @@ R0011448.DNG on portra400 (4000x6000, RAW, seed 7)
   halation       0.05 s  (23 layers: 23 Neural Engine, 0 GPU, 0 CPU)
   inhibition     0.06 s  (3 layers: 3 Neural Engine, 0 GPU, 0 CPU)
   develop        1.83 s  (347.91 billion crystals)
-  scan           0.08 s  (frame metered -4.3 stops from grey; print corrected +2.5 stops)
+  print          0.08 s  (frame metered -4.3 stops from grey; print corrected +2.5 stops)
 ```
 
 Develop a roll in one go, so the Neural Engine models load once:
@@ -65,6 +73,7 @@ soup develop in.dng --stock tmax3200 --push 2 # EI 3200, pushed as Kodak says
 soup develop in.dng --exposure 1 --push 1     # overexpose a stop, push a stop
 soup develop in.dng -o out.tif                # 16-bit TIFF
 soup develop in.dng --negative                # also save the negative
+soup develop in.dng --print scanner           # invert like a lab scanner instead
 soup microscope in.dng --at 0.5,0.3           # magnify the grain
 soup curve --stock gold200 --push 2           # print a characteristic curve
 ```
@@ -78,7 +87,60 @@ TIFF named `<print>-negative.tif`. It shows the negative as it would look on a
 light table: orange base and mask, inverted colours, with the grain, halation
 and edge effects of the print. Bare base in the clearest channel is white, so
 nothing clips. It works like a camera scan of real film, so you can invert it
-yourself in Negative Lab Pro or similar software instead of using soup's scan.
+yourself in Negative Lab Pro or similar software instead of using soup's print.
+
+## The print
+
+By default a colour negative is printed the way an enlarger or a minilab's
+optical printer prints it, onto Kodak Endura colour paper, and the print is
+looked at under D50. Everything in this stage is spectral, in 10 nm steps
+from 380 to 730 nm:
+
+1. The negative's three dyes and its orange mask give its density at each
+   wavelength.
+2. 3200 K tungsten light, through a heat-absorbing glass, passes through the
+   negative. Each of the paper's three layers adds up what reaches it
+   against its own spectral sensitivity.
+3. The printer is balanced for the stock, as a lab sets up its filter pack,
+   so the stock's middle grey prints as a neutral grey.
+4. The paper's characteristic curve turns each layer's exposure into an
+   amount of its dye. The paper's dye spectra give the print's reflectance,
+   and the CIE observer under D50 turns that into sRGB, with the paper's
+   white as white.
+
+So the paper's own dyes shape the colour, and the negative's contrast reaches
+the print in full. Phoenix, at gamma 1.2, prints harsh and saturated, as
+optical prints of it do. A thin negative prints with grey, muddy shadows,
+because the lab lightens the print and the film's fog no longer reaches the
+paper's black. Cameras keep RAW files a stop or two under where a film
+shooter would expose a negative, so `--exposure 1` or `2` often prints
+better, just as overexposing real negative film does.
+
+`--print scanner` inverts the negative the way a lab scanner does instead:
+it sets the black point on the film's fog, balances the channels and prints
+through a paper-like curve. Black-and-white film prints the same way with
+either setting.
+
+Where the data comes from:
+
+| part | source |
+|---|---|
+| negative dyes | the separate spectral dye density curves on Kodak's Vision3 500T sheet (H-1-5219t), used for every stock |
+| orange mask | ideal: each dye's unwanted absorption is cancelled by its coupler; the base's colour is each stock's published D-min |
+| printing density | SMPTE RP 180, table 1, which sets the scale of each negative dye |
+| paper dyes | Kodak Endura Premier (E-4070) |
+| paper sensitivity and curve | Kodak Endura Metallic (E-4028), the only Endura sheet found that still publishes them |
+| viewing | CIE D50 and the CIE 1931 observer |
+
+Two corrections stand in for what manufacturers build into a real negative.
+Datasheets give the three layers different Status M contrasts so that the
+paper, which sees the dyes differently, gets matched ones; one set of dye
+curves can't carry that, so soup scales each dye until the paper sees the
+same contrast in every layer at middle grey. Negatives also use their
+inter-image effects to make up for the print dyes' unwanted absorptions; how
+far is not published, and soup cancels the print's colour crosstalk fully at
+middle grey. Without it a ColorChecker keeps about two-thirds of its chroma;
+with it Portra keeps 85% and Ektar 90%.
 
 ## Stocks
 
@@ -157,7 +219,8 @@ tungsten-lit rooms on `portra400` come out amber, as they would on film.
 | halation | Neural Engine | light that passes through the emulsion, reflects off the back of the base and exposes it again, as a near and a far glow, mostly into the red record |
 | inhibition | Neural Engine | developer exhaustion and DIR-coupler inhibitors diffuse sideways from dense areas and slow development nearby. This gives edge effects and stronger colour separation |
 | develop | GPU | the crystals behind every pixel: sizes from the emulsion's distribution, a Poisson count of absorbed photons each, a latent image for those that caught at least four, and a chance of developing that grows with the latent image and the development time |
-| scan | GPU | the dye spreads; a scanner meters the negative, sets its black point on the film's fog, balances the channels and prints through a paper curve set up for a normal negative. Like a lab scanner's auto-levels it takes back about half of a film's departure from normal contrast, so soft films still print a little soft and contrasty or pushed ones a little hard |
+| print | GPU | the dye spreads; the lab meters the negative and corrects the print exposure; the negative is printed spectrally onto colour paper (see [The print](#the-print)) |
+| scan | GPU | with `--print scanner`, and for black and white: a scanner sets its black point on the film's fog, balances the channels and prints through a paper curve set up for a normal negative. Like a lab scanner's auto-levels it takes back about half of a film's departure from normal contrast, so soft films still print a little soft and contrasty or pushed ones a little hard |
 
 Each colour record has three emulsions: fast with large crystals, medium, and
 slow with small crystals. Their sum gives the long straight characteristic
@@ -253,6 +316,11 @@ The tests need a Mac with Metal and Core ML.
 - **The chemistry is a rate model.** Development time and inhibition are
   modelled; developer type, temperature, agitation and reciprocity failure are
   not.
+- **The print's curves were read off plots by eye**, so expect errors of a
+  few hundredths in density and a few nanometres in wavelength. Every colour
+  negative uses Vision3's dyes and an ideal mask, so stocks differ in the
+  print through their sensitivities, contrast, D-min and inter-image
+  effects, not their dyes.
 - **The full frame blurs dye clouds and scanner optics together**
   (`scan_spread_um`), while the microscope draws each crystal's own dye cloud.
 

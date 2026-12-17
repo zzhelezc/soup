@@ -1,6 +1,6 @@
 //! Runs one frame through the whole process: exposure, halation, the
 //! developer's adjacency effects, crystal-by-crystal development, dye
-//! clouds, and the scan.
+//! clouds, and the print (on paper, or by a scanner).
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use crate::decode::Scene;
 use crate::film::{self, Curves, GREY, SizeTable};
 use crate::gpu::{self, Buffer, Gpu};
 use crate::optics::{Models, Network, Placement};
+use crate::print;
 use crate::stock::{Kind, Stock};
 
 /// Largest number of pixels (counting each layer) one command buffer
@@ -55,11 +56,27 @@ pub struct Settings {
     pub print_stops: f32,
     /// Multiplier on the print curve's contrast.
     pub print_contrast: f32,
-    /// Whether the scanner meters the negative and corrects the print
-    /// exposure, as lab scanners do frame by frame.
+    /// Whether the scanner or printer meters the negative and corrects the
+    /// print exposure, as labs do frame by frame.
     pub auto_print: bool,
+    pub printing: Printing,
     /// Whether to render the negative as well as the print.
     pub negative: bool,
+}
+
+/// How a colour negative becomes a positive. Black-and-white negatives
+/// print on the same curve either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Printing {
+    /// Printed with tungsten light onto colour paper, as an enlarger or a
+    /// minilab's optical printer does. The paper's own dyes and spectral
+    /// sensitivities shape the colour, and the negative's contrast carries
+    /// through to the print.
+    Paper,
+    /// Scanned and inverted channel by channel, as a lab scanner does,
+    /// which takes back some of the negative's contrast and its colour
+    /// crossovers.
+    Scanner,
 }
 
 /// A developed and scanned frame, plus the intermediate fields the grain
@@ -133,7 +150,7 @@ pub struct Report {
     pub halation: Duration,
     pub inhibition: Duration,
     pub development: Duration,
-    pub scan: Duration,
+    pub print: Duration,
     pub halation_placement: Option<Placement>,
     pub inhibition_placement: Option<Placement>,
 }
@@ -445,7 +462,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     report.development = started.elapsed();
 
     // 5. Spread the dye the way the emulsion and scanner optics do, then
-    //    scan.
+    //    print or scan.
     let started = Instant::now();
     let commands = gpu.command_buffer()?;
     let cloud = gaussian_weights(stock.scan_spread_um / pitch_um);
@@ -477,13 +494,34 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     let output = gpu.floats(pixels * 4)?;
     let print_stops = settings.print_stops + report.print_correction_stops;
     let scan = scan_params(stock, &curves, settings, print_stops, width, height);
-    gpu.dispatch(
-        &commands,
-        &gpu.scan,
-        &[&density, &output],
-        &scan,
-        [width, height, 1],
-    )?;
+    match (settings.printing, stock.kind) {
+        (Printing::Paper, Kind::ColourNegative) => {
+            let params = print::print_params(
+                stock,
+                &curves,
+                print_stops,
+                settings.print_contrast,
+                width,
+                height,
+            );
+            gpu.dispatch(
+                &commands,
+                &gpu.paper_print,
+                &[&density, &output],
+                &params,
+                [width, height, 1],
+            )?;
+        }
+        (Printing::Scanner, _) | (_, Kind::BlackAndWhite) => {
+            gpu.dispatch(
+                &commands,
+                &gpu.scan,
+                &[&density, &output],
+                &scan,
+                [width, height, 1],
+            )?;
+        }
+    }
 
     let negative = if settings.negative {
         let buffer = gpu.floats(pixels * 4)?;
@@ -511,7 +549,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     let image = unsafe { gpu::floats(&output)[..pixels * 4].to_vec() };
     // SAFETY: as above.
     let negative = negative.map(|buffer| unsafe { gpu::floats(&buffer)[..pixels * 4].to_vec() });
-    report.scan = started.elapsed();
+    report.print = started.elapsed();
 
     Ok(Developed {
         width,
@@ -744,6 +782,7 @@ mod tests {
             print_stops: 0.0,
             print_contrast: 1.0,
             auto_print: false,
+            printing: Printing::Scanner,
             negative: true,
         }
     }

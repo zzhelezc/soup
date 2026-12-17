@@ -7,6 +7,7 @@ mod film;
 mod gpu;
 mod microscope;
 mod optics;
+mod print;
 mod protobuf;
 mod spectral;
 mod stock;
@@ -30,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Develop photographs and save the scanned prints.
+    /// Develop photographs and save the prints.
     Develop {
         /// RAW files (DNG, ProRAW, ARW, NEF, CR3 and the rest), or any image
         /// macOS can open. Several files develop as a roll: one process, the
@@ -114,14 +115,18 @@ struct FilmArgs {
     /// to be. Only affects halation.
     #[arg(long, default_value_t = 4.0)]
     clip_boost: f32,
-    /// Stops of exposure added when printing the scan.
+    /// How a colour negative becomes a picture: printed onto colour paper,
+    /// or inverted by a lab scanner.
+    #[arg(long = "print", value_enum, default_value_t = develop::Printing::Paper)]
+    printing: develop::Printing,
+    /// Stops of exposure added when printing.
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     print_exposure: f32,
     /// Contrast of the print, 1 for normal.
     #[arg(long, default_value_t = 1.0)]
     print_contrast: f32,
-    /// Print at the exposure given, without the scanner metering the
-    /// negative and correcting the print the way a lab scanner does.
+    /// Print at the exposure given, without the printer or scanner metering
+    /// the negative and correcting the print the way a lab does.
     #[arg(long)]
     no_auto_print: bool,
     /// Where the halation and inhibition networks run.
@@ -285,6 +290,7 @@ fn develop_file(
         print_stops: film.print_exposure,
         print_contrast: film.print_contrast,
         auto_print: !film.no_auto_print,
+        printing: film.printing,
         negative: negative == Negative::Save,
     };
     let frame = develop::develop(gpu, models, &scene, &settings)?;
@@ -331,8 +337,8 @@ fn print_report(report: &Report, decoded: std::time::Duration) {
         report.crystals / 1e9
     );
     eprintln!(
-        "  scan        {:>7.2} s  (frame metered {:+.1} stops from grey; print corrected {:+.1} stops)",
-        report.scan.as_secs_f32(),
+        "  print       {:>7.2} s  (frame metered {:+.1} stops from grey; print corrected {:+.1} stops)",
+        report.print.as_secs_f32(),
         report.metered_stops,
         report.print_correction_stops
     );

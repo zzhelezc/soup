@@ -75,6 +75,17 @@ pub enum Kind {
     BlackAndWhite,
 }
 
+/// Whether a colour negative's couplers are coloured to mask its dyes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mask {
+    /// Coloured masking couplers, which give the film its orange base. As
+    /// dye forms, the couplers it uses lose their colour, which cancels
+    /// most of the dye's absorption outside its own band.
+    Orange,
+    /// No masking couplers, as on Harman Phoenix and black-and-white film.
+    Absent,
+}
+
 #[derive(Debug, Clone)]
 pub struct Stock {
     /// The name used on the command line.
@@ -125,6 +136,8 @@ pub struct Stock {
     /// Density of the film base plus orange mask in each scanner channel.
     /// Only the grain microscope shows it; the scan divides it out.
     pub base_density: [f32; 3],
+    /// Whether the couplers are coloured to mask the dyes.
+    pub mask: Mask,
 }
 
 /// Photons absorbed per square micrometre of crystal at middle grey, for
@@ -232,6 +245,7 @@ impl Stock {
             scan_spread_um: sheet.scan_spread_um,
             dye_crosstalk: sheet.dye_crosstalk,
             base_density: sheet.base_density,
+            mask: sheet.mask,
         }
     }
 }

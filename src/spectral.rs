@@ -169,7 +169,7 @@ impl Camera {
     }
 }
 
-const XYZ_TO_LINEAR_SRGB: [[f32; 3]; 3] = [
+pub(crate) const XYZ_TO_LINEAR_SRGB: [[f32; 3]; 3] = [
     [3.2406, -1.5372, -0.4986],
     [-0.9689, 1.8758, 0.0415],
     [0.0557, -0.2040, 1.0570],
@@ -179,7 +179,7 @@ const D65_WHITE: [f32; 3] = [0.95047, 1.0, 1.08883];
 
 /// The Bradford chromatic adaptation from a white point (XYZ, Y = 1) to
 /// D65, the white of sRGB. Camera white balance does much the same.
-fn bradford_to_d65(source_white: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn bradford_to_d65(source_white: [f32; 3]) -> [[f32; 3]; 3] {
     const BRADFORD: [[f32; 3]; 3] = [
         [0.8951, 0.2664, -0.1614],
         [-0.7502, 1.7135, 0.0367],
@@ -208,11 +208,11 @@ fn bradford_to_d65(source_white: [f32; 3]) -> [[f32; 3]; 3] {
     result
 }
 
-fn multiply(matrix: &[[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
+pub(crate) fn multiply(matrix: &[[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
     matrix.map(|row| row[0] * vector[0] + row[1] * vector[1] + row[2] * vector[2])
 }
 
-fn invert(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn invert(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let cofactor = |r0: usize, r1: usize, c0: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
     let adjugate = [
         [cofactor(1, 2, 1, 2), -cofactor(0, 2, 1, 2), cofactor(0, 1, 1, 2)],
@@ -224,7 +224,7 @@ fn invert(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 /// Spectral power of a black body at `kelvin`, in arbitrary units.
-fn planck(nm: f32, kelvin: f32) -> f32 {
+pub(crate) fn planck(nm: f32, kelvin: f32) -> f32 {
     const SECOND_RADIATION_CONSTANT_NM_K: f64 = 1.438_777e7;
     let nm = nm as f64;
     let power = 1.0 / (nm.powi(5) * ((SECOND_RADIATION_CONSTANT_NM_K / (nm * kelvin as f64)).exp() - 1.0));
@@ -234,7 +234,7 @@ fn planck(nm: f32, kelvin: f32) -> f32 {
 /// The CIE 1931 2° colour-matching functions, from the multi-lobe Gaussian
 /// fit of Wyman, Sloan and Shirley (2013), which is within a few percent of
 /// the tabulated functions.
-fn cie_1931(nm: f32) -> [f32; 3] {
+pub(crate) fn cie_1931(nm: f32) -> [f32; 3] {
     let lobe = |mean: f32, below: f32, above: f32| {
         let sigma = if nm < mean { below } else { above };
         (-0.5 * ((nm - mean) / sigma).powi(2)).exp()
