@@ -5,12 +5,13 @@
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSColor, NSFont, NSSlider, NSTextAlignment, NSTextField, NSView,
+    NSAutoresizingMaskOptions, NSButton, NSFont, NSSlider, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
 use super::Target;
+use super::look::{self, Track};
 use crate::video::Span;
 
 /// Height of the timeline, in points.
@@ -25,6 +26,8 @@ const BUTTON_WIDTH: f64 = 84.0;
 pub(super) struct Timeline {
     slider: Retained<NSSlider>,
     time: Retained<NSTextField>,
+    /// Start here, End here and Whole clip.
+    buttons: Vec<Retained<NSButton>>,
     frames: u64,
     frame_rate: f64,
     /// The frames a render renders.
@@ -54,18 +57,14 @@ impl Timeline {
         ];
         let buttons_width = BUTTON_WIDTH * buttons.len() as f64;
         let slider_width = frame.size.width - buttons_width - TIME_WIDTH - 2.0 * gap;
-        // SAFETY: the target is an object with the `changed:` method.
-        let slider = unsafe {
-            NSSlider::sliderWithValue_minValue_maxValue_target_action(
-                0.0,
-                0.0,
-                frames.saturating_sub(1) as f64,
-                Some(target),
-                Some(sel!(changed:)),
-                mtm,
-            )
-        };
-        slider.setContinuous(true);
+        let slider = look::slider(
+            mtm,
+            Track::Plain,
+            (0.0, frames.saturating_sub(1) as f64),
+            0.0,
+            target,
+            sel!(changed:),
+        );
         slider.setFrame(CGRect {
             origin: CGPoint {
                 x: frame.origin.x,
@@ -84,6 +83,7 @@ impl Timeline {
         )));
         parent.addSubview(&slider);
 
+        let mut made_buttons = Vec::with_capacity(buttons.len());
         for (index, (title, action, tip)) in buttons.into_iter().enumerate() {
             // SAFETY: the target is an object with the action's method.
             let button = unsafe {
@@ -94,7 +94,7 @@ impl Timeline {
                     mtm,
                 )
             };
-            button.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            look::flat_button(&button, false);
             button.setToolTip(Some(&NSString::from_str(tip)));
             button.setFrame(CGRect {
                 origin: CGPoint {
@@ -110,11 +110,12 @@ impl Timeline {
                 NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
             );
             parent.addSubview(&button);
+            made_buttons.push(button);
         }
 
         let time = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         time.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0)));
-        time.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.72, 1.0)));
+        time.setTextColor(Some(&look::grey(look::LABEL, 1.0)));
         time.setAlignment(NSTextAlignment::Right);
         // Two lines: the frame on screen, and what a render renders.
         time.setFrame(CGRect {
@@ -135,6 +136,7 @@ impl Timeline {
         let timeline = Timeline {
             slider,
             time,
+            buttons: made_buttons,
             frames,
             frame_rate,
             span: Span {
@@ -188,6 +190,15 @@ impl Timeline {
             last: self.frames.saturating_sub(1),
         };
         self.show_time();
+    }
+
+    /// Hides the timeline, or shows it again.
+    pub(super) fn set_hidden(&self, hidden: bool) {
+        self.slider.setHidden(hidden);
+        self.time.setHidden(hidden);
+        for button in &self.buttons {
+            button.setHidden(hidden);
+        }
     }
 
     /// Shows the chosen frame's time and number beside the slider, and

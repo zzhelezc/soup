@@ -1,6 +1,6 @@
 [package]
 name = "soup"
-version = "0.8.0" # semver 2.0; every version has its entry in CHANGELOG.md
+version = "0.9.0" # semver 2.0; every version has its entry in CHANGELOG.md
 edition = "2024"
 
 [dependencies]
@@ -8,7 +8,7 @@ anyhow = "1.0.105"
 block2 = "0.6.2"
 clap = { version = "4.6.10", features = ["derive"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSView", "NSScrollView", "NSClipView", "NSImageView", "NSControl", "NSImage", "NSImageRep", "NSScreen", "NSEvent", "NSColor", "NSColorSpace", "NSGraphics", "NSText", "NSFont", "NSFontDescriptor", "NSTextField", "NSProgressIndicator", "NSGestureRecognizer", "NSClickGestureRecognizer", "NSAlert", "NSSavePanel", "NSOpenPanel", "NSPanel", "NSAppearance", "NSSlider", "NSPopUpButton", "NSButton", "NSButtonCell", "NSActionCell", "NSCell", "NSMenu", "NSMenuItem", "NSParagraphStyle", "objc2-core-graphics", "objc2-quartz-core", "objc2-core-foundation", "block2"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSView", "NSScrollView", "NSClipView", "NSImageView", "NSControl", "NSImage", "NSImageRep", "NSScreen", "NSEvent", "NSColor", "NSColorSpace", "NSGraphics", "NSText", "NSFont", "NSFontDescriptor", "NSTextField", "NSProgressIndicator", "NSGestureRecognizer", "NSClickGestureRecognizer", "NSAlert", "NSSavePanel", "NSOpenPanel", "NSPanel", "NSAppearance", "NSSlider", "NSSliderCell", "NSBezierPath", "NSGradient", "NSPopUpButton", "NSButton", "NSButtonCell", "NSActionCell", "NSCell", "NSMenu", "NSMenuItem", "NSParagraphStyle", "objc2-core-graphics", "objc2-quartz-core", "objc2-core-foundation", "block2"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"

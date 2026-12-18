@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 
+use crate::crop::Crop;
 use crate::decode::Scene;
 use crate::film::{self, Curves, GREY, SizeTable};
 use crate::gpu::{self, Buffer, Gpu};
@@ -79,6 +80,10 @@ pub struct Settings {
     /// How much a clip's frames flicker, as a multiple of a well-kept
     /// camera's. Photos ignore it.
     pub flicker: f32,
+    /// The part of the frame the print keeps. The whole frame is developed,
+    /// so halation and the lab's metering see all of it; the print and its
+    /// negative are cut when they are saved, shown or rendered.
+    pub crop: Crop,
 }
 
 /// How a colour negative becomes a positive. Black-and-white negatives
@@ -799,6 +804,7 @@ fn scan_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crop;
     use crate::optics::Target;
     use crate::stock;
 
@@ -849,6 +855,7 @@ mod tests {
             negative: true,
             weave: 0.0,
             flicker: 0.0,
+            crop: crop::WHOLE,
         }
     }
 

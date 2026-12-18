@@ -252,6 +252,7 @@ choose. You can save as many prints as you like; closing the window ends
 ```bash
 soup edit R0011448.DNG
 soup edit R0011448.DNG --stock gold200 --exposure 0.5   # start from these settings
+soup develop R0011448.DNG --crop 4:5                    # crop to 4:5 from the middle
 ```
 
 The preview is the photo scaled to 1600 pixels on its longer side and
@@ -264,9 +265,14 @@ print scaled to the same size. The crystals stay the same while you edit, so
 a change of setting doesn't also change the grain; **New grain** picks new
 ones.
 
-Each slider shows its value above its right end. Click the value to type
-one, and double-click the slider's name to put it back to soup's default.
-The panel scrolls if the window is too short for it.
+The panel is laid out in the manner of Lightroom Classic's Develop panel:
+dark greys, a histogram of the print at the top, and the settings in
+sections. Click a section's name to fold it away, and again to open it.
+Each slider has its name on its left and its value on its right; Warmth
+and Tint are shaded with the colours they move the print towards. Click a
+value to type one, and double-click a slider's name to put it back to
+soup's default; the name's tooltip says what the value counts. The panel
+scrolls if the window is too short for it.
 
 Under **Preview**:
 
@@ -278,6 +284,34 @@ Under **Preview**:
   on paper.
 - **Show the photo beside it** shows the photo as decoded, before the film,
   on the left.
+
+To look closely, zoom in: pinch, or use **View** › **Zoom In** (`⌘=`),
+**Zoom Out** (`⌘-`), **Whole Picture** (`⌘0`) and **Actual Pixels**
+(`⌘1`), which shows one of the print's pixels on each of the screen's.
+Double-click the picture to go between the whole picture and its actual
+pixels. Drag a zoomed picture to move around it. Once you zoom past the
+preview's pixels, soup develops the photo at its own size, as Save does,
+and shows that print when it is ready, a few seconds later; until then the
+preview is shown enlarged. The grain is then the print's own, not averaged
+into the preview's coarser pixels.
+
+**Picture Full Screen** (`⌘F`, or `F` once you have clicked the picture)
+shows the picture alone, filling the screen, developed at its own size.
+`Esc` or `F` brings the panel back.
+
+Under **Crop**, pick a **Shape**: the whole frame, **Free** for any shape,
+or 3:2, 4:3, 5:4, 1:1, 16:9, 1.85:1 or 2.39:1. A listed shape's long side
+lies along the frame's; tick **Turn the crop** to lay it across, for 4:5
+from a landscape photo. Picking a shape, or **Adjust crop** (`⌘R`, or `R`
+once you have clicked the picture), shows the whole frame with the crop
+as a rectangle on it and the rest dimmed, with lines at its thirds. Drag
+inside the rectangle to move it, and its corners or edges to resize it; a
+listed shape keeps its shape, and dragging the whole frame's edges makes a
+Free crop. **Done**, `Return` or `R` shows the cropped print again. The
+whole frame is still developed, so halation and the lab's metering see all
+of it; the print and its negative are cut when they are shown and saved. `--crop 4:5` starts the editor with a crop,
+and crops what `soup develop` saves, from the middle of the frame. A clip is
+rendered at the crop's size.
 
 To compare two edits, tick **Compare two edits** at the top of the panel.
 The window then shows two edits side by side, A on the left and B on the
@@ -443,6 +477,17 @@ Among them:
 - Prints keep their metadata in JPEG, PNG and TIFF.
 
 The tests need a Mac with Metal and Core ML.
+
+A debug build of `soup edit` can save its window as a PNG, for looking at
+the design where the screen can't be recorded: with `SOUP_EDIT_SNAPSHOT`
+set to a path, it saves the window there a second after the first preview
+and quits.
+
+```bash
+cargo build
+SOUP_EDIT_SNAPSHOT=window.png ./target/debug/soup edit photo.dng
+SOUP_EDIT_SNAPSHOT=crop.png SOUP_EDIT_SNAPSHOT_CROP=1 ./target/debug/soup edit photo.dng --crop 4:5
+```
 
 ## Video
 

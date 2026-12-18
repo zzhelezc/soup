@@ -24,6 +24,7 @@ use objc2_image_io::{
 };
 
 use crate::appearance;
+use crate::crop::{self, Crop};
 use crate::develop::{Developed, Printing};
 use crate::stock::Stock;
 
@@ -105,10 +106,10 @@ pub fn write(
     std::fs::rename(&partial, path).with_context(|| format!("could not write {}", path.display()))
 }
 
-/// Saves a developed frame's print at `path`, with soup's notes, and its
-/// negative, if it has one, beside it as `<print>-negative.tif`. Returns the
-/// paths saved, the print's first.
-pub fn save_print(path: &Path, frame: &Developed, stock: &Stock) -> Result<Vec<PathBuf>> {
+/// Saves a developed frame's print at `path`, cut to `crop`, with soup's
+/// notes, and its negative, if it has one, cut the same way beside it as
+/// `<print>-negative.tif`. Returns the paths saved, the print's first.
+pub fn save_print(path: &Path, frame: &Developed, stock: &Stock, crop: Crop) -> Result<Vec<PathBuf>> {
     // A paper print is matched to the light it is seen in; a film print
     // and a scan are made to be seen as they are.
     let illuminance = match frame.printed {
@@ -120,12 +121,15 @@ pub fn save_print(path: &Path, frame: &Developed, stock: &Stock) -> Result<Vec<P
         printed: frame.printed,
         illuminance,
     };
-    write(path, frame.width, frame.height, &frame.image, frame.colour, Some(&notes))?;
+    let area = crop.area(frame.width, frame.height);
+    let print = crop::cut(&frame.image, frame.width, area);
+    write(path, area.width, area.height, &print, frame.colour, Some(&notes))?;
     let mut saved = vec![path.to_owned()];
     if let Some(pixels) = &frame.negative {
         let stem = path.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default();
         let negative_path = path.with_file_name(format!("{stem}-negative.tif"));
-        write(&negative_path, frame.width, frame.height, pixels, ColourSpace::Srgb, None)?;
+        let negative = crop::cut(pixels, frame.width, area);
+        write(&negative_path, area.width, area.height, &negative, ColourSpace::Srgb, None)?;
         saved.push(negative_path);
     }
     Ok(saved)

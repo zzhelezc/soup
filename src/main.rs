@@ -1,6 +1,7 @@
 mod appearance;
 mod calibrate;
 mod calibrated;
+mod crop;
 mod datasheets;
 mod decode;
 mod develop;
@@ -224,6 +225,12 @@ struct FilmArgs {
     /// Photos ignore it.
     #[arg(long)]
     flicker: Option<f32>,
+    /// Crops the print to an aspect ratio, as width:height (3:2, 4:5, 1:1,
+    /// 2.39:1) or one number, keeping the largest part of the frame of that
+    /// shape, from its middle. The whole frame is still developed. `soup
+    /// microscope` ignores it.
+    #[arg(long, value_parser = crop::parse_aspect)]
+    crop: Option<f32>,
     /// Where the halation and inhibition networks run.
     #[arg(long, value_enum, default_value_t = optics::Target::NeuralEngine)]
     optics: optics::Target,
@@ -246,6 +253,11 @@ enum Medium {
 }
 
 impl FilmArgs {
+    /// The crop `--crop` asks for, in the middle of the frame.
+    fn crop(&self) -> crop::Crop {
+        self.crop.map_or(crop::WHOLE, crop::Crop::centred)
+    }
+
     fn settings(
         &self,
         stock: &'static stock::Stock,
@@ -280,6 +292,7 @@ impl FilmArgs {
             negative: negative == Negative::Save,
             weave,
             flicker,
+            crop: self.crop(),
         }
     }
 }
@@ -460,7 +473,7 @@ fn develop_roll(
         }
         let result = develop_file(&gpu, &mut models, input, stock, film, seed, negative).and_then(|frame| {
             let started = Instant::now();
-            let saved = image_file::save_print(&path, &frame, stock)?;
+            let saved = image_file::save_print(&path, &frame, stock, film.crop())?;
             eprintln!("  save        {:>7.2} s", started.elapsed().as_secs_f32());
             Ok(saved)
         });

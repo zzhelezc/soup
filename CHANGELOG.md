@@ -19,6 +19,28 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+### Added
+
+- `soup edit` zooms: pinch, `⌘=` and `⌘-`, `⌘0` for the whole picture,
+  `⌘1` or a double-click for actual pixels. Zoomed past the preview, it
+  develops the photo at full size and shows that.
+- **Picture Full Screen** in `soup edit` (`⌘F`, or `F` on the picture)
+  shows the full-size print alone, filling the screen. `Esc` leaves it.
+- Cropping to an aspect ratio: `--crop 4:5` for `soup develop` and `soup
+  edit`. In the editor, a **Crop** section with common shapes and a free
+  one, and a rectangle on the whole frame (**Adjust crop**, `⌘R`) that is
+  moved and resized by dragging. Clips render at the crop's size.
+- A histogram of the print at the top of the editor's panel.
+
+### Changed
+
+- The editor is restyled in the manner of Lightroom Classic's Develop
+  panel: dark greys, sections that fold away, one-line sliders with a small
+  pointer (Warmth and Tint shaded with their colours), grey checkboxes, flat
+  buttons, and a dark strip under the picture.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added
@@ -210,6 +232,7 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.9.0]: #090---2026-12-18
 [0.8.0]: #080---2026-12-18
 [0.7.2]: #072---2026-12-18
 [0.7.1]: #071---2026-12-18

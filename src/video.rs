@@ -51,6 +51,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
 
 use crate::appearance;
+use crate::crop;
 use crate::decode::{self, Scene};
 use crate::develop::{self, Settings};
 use crate::gpu::Gpu;
@@ -766,11 +767,14 @@ pub fn render(
     settings.negative = false;
 
     let source = Source { clip, span };
-    let mut writer = Writer::create(path, clip.width, clip.height, Some(source))?;
+    // A cropped film is the crop's size in the clip's pixels, which encoders
+    // need to be even.
+    let kept = settings.crop.area(clip.width, clip.height).even();
     let output = gate::Size {
-        width: clip.width,
-        height: clip.height,
+        width: kept.width,
+        height: kept.height,
     };
+    let mut writer = Writer::create(path, output.width, output.height, Some(source))?;
     let longest = developed_longest(clip, &settings);
     let mut done = 0;
     for frame in clip.frames_of(span)? {
@@ -782,12 +786,14 @@ pub fn render(
             Cow::Borrowed(&frame.scene)
         };
         let developed = develop::develop(gpu, models, &scene, &frame_settings)?;
+        let area = settings.crop.area(developed.width, developed.height);
+        let cropped = crop::cut(&developed.image, developed.width, area);
         let developed_size = gate::Size {
-            width: developed.width,
-            height: developed.height,
+            width: area.width,
+            height: area.height,
         };
         let offset = gate::weave(&settings, frame.index, output.width, output.height);
-        let print = gate::projected(&developed.image, developed_size, output, offset);
+        let print = gate::projected(&cropped, developed_size, output, offset);
         writer.append(&print, output.width, output.height, frame.time)?;
         done += 1;
         let report = Progress {
@@ -1654,6 +1660,7 @@ pub(crate) mod tests {
             negative: false,
             weave: 0.0,
             flicker: 0.0,
+            crop: crop::WHOLE,
         }
     }
 

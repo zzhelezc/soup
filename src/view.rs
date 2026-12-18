@@ -482,12 +482,6 @@ impl Mount {
         );
     }
 
-    /// Shows the mat alone, `mat` in linear extended Display P3, for
-    /// something else to be shown on it.
-    pub(crate) fn show_mat(&self, mat: [f32; 3]) {
-        self.set(None, linear_p3(mat).as_deref());
-    }
-
     /// Shows an image as its colour profile says, on a neutral mat.
     pub(crate) fn show_as_is(&self, image: &CGImage) {
         self.set(Some(image), srgb_grey(MAT_REFLECTANCE).as_deref());
@@ -708,7 +702,7 @@ pub(crate) fn srgb_encode(linear: f32) -> f32 {
     }
 }
 
-fn linear_p3([red, green, blue]: [f32; 3]) -> Option<CFRetained<CGColor>> {
+pub(crate) fn linear_p3([red, green, blue]: [f32; 3]) -> Option<CFRetained<CGColor>> {
     // SAFETY: a system colour space constant, always set.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }))?;
     let components = [red as CGFloat, green as CGFloat, blue as CGFloat, 1.0];

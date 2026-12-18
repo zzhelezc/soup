@@ -5,6 +5,10 @@
 //! models and the decoded photo, or for a clip, the frame on screen. The window sends it jobs and collects what
 //! it finished. Previews that pile up while it works are skipped, all but the
 //! newest; saves are never skipped.
+//!
+//! A preview can also be asked for at full size, for looking closely: the
+//! photo is developed at its own size, as Save develops it, so the grain is
+//! the print's own rather than averaged into the preview's coarser pixels.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,9 +19,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use super::look::{self, Histogram};
 use crate::appearance::{self, Lut, PrintRoom, Screen, Surround};
+use crate::crop::{self, Crop};
 use crate::decode::{self, Scene, White};
-use crate::develop::{self, Developed, Printing, Settings};
+use crate::develop::{self, Developed, Printing, Report, Settings};
 use crate::gpu::Gpu;
 use crate::image_file::{self, ColourSpace};
 use crate::optics::{self, Models};
@@ -79,6 +85,17 @@ pub(super) struct Preview {
     /// start.
     pub(super) at: f64,
     pub(super) look: Look,
+    pub(super) scale: Scale,
+}
+
+/// How big a preview is developed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Scale {
+    /// From the photo scaled down to `PREVIEW_PIXELS` on its longer side.
+    Preview,
+    /// From the photo at its own size, or a clip's frame at the size a
+    /// render develops it.
+    Full,
 }
 
 /// One way of developing the photo.
@@ -149,6 +166,7 @@ enum Job {
 pub(super) enum Finished {
     Preview {
         number: u64,
+        scale: Scale,
         shown: Result<Shown>,
     },
     Save {
@@ -167,6 +185,12 @@ pub(super) struct Shown {
     /// What the status line says about it.
     pub(super) status: String,
     pub(super) raw: bool,
+    /// How many pixels of the full-size picture each of the pictures'
+    /// pixels stands for along a side: 1 at full size.
+    pub(super) pixel_scale: f64,
+    /// The levels of the selected edit's print, cropped, as its file holds
+    /// them.
+    pub(super) histogram: Box<Histogram>,
 }
 
 impl Worker {
@@ -248,8 +272,46 @@ struct Developer {
     previews: Previews,
     /// The last screen matching table built, with what it was built for.
     lut: Option<(LutFor, Lut)>,
-    /// The edits of the last preview, developed.
-    developed: Vec<(DevelopedFor, Rc<Developed>)>,
+    /// The edits of the last preview, developed, at either scale.
+    developed: Vec<(DevelopedFor, Scale, Rc<Frame>)>,
+}
+
+/// A developed frame, without the fields it was developed from, which are
+/// larger than the print and which previews don't need.
+struct Frame {
+    width: usize,
+    height: usize,
+    /// The print, RGBA encoded with the sRGB curve, row by row.
+    image: Vec<f32>,
+    colour: ColourSpace,
+    printed: Printing,
+    negative: Option<Vec<f32>>,
+    report: Report,
+}
+
+impl Frame {
+    fn new(developed: Developed) -> Frame {
+        let Developed {
+            width,
+            height,
+            image,
+            colour,
+            printed,
+            negative,
+            report,
+            pitch_um: _,
+            fields: _,
+        } = developed;
+        Frame {
+            width,
+            height,
+            image,
+            colour,
+            printed,
+            negative,
+            report,
+        }
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -302,8 +364,9 @@ impl Developer {
     fn run(&mut self, jobs: &Receiver<Job>, finished: &Sender<Finished>) {
         while let Ok(first) = jobs.recv() {
             // Saves are all done, in order; of the previews waiting, only the
-            // newest.
+            // newest of each scale.
             let mut newest = None;
+            let mut newest_full = None;
             for job in std::iter::once(first).chain(jobs.try_iter()) {
                 match job {
                     Job::Save(save) => {
@@ -311,13 +374,24 @@ impl Developer {
                             return;
                         }
                     }
-                    Job::Preview(preview) => newest = Some(preview),
+                    Job::Preview(preview) => match preview.scale {
+                        Scale::Preview => newest = Some(preview),
+                        Scale::Full => newest_full = Some(preview),
+                    },
                 }
             }
-            if let Some(preview) = newest {
+            // A full-size preview asked for before the newest preview shows
+            // settings that have changed since, and takes seconds.
+            if let (Some(full), Some(preview)) = (&newest_full, &newest)
+                && full.number < preview.number
+            {
+                newest_full = None;
+            }
+            for preview in [newest, newest_full].into_iter().flatten() {
                 let shown = self.preview(&preview);
                 let done = Finished::Preview {
                     number: preview.number,
+                    scale: preview.scale,
                     shown,
                 };
                 if finished.send(done).is_err() {
@@ -341,14 +415,15 @@ impl Developer {
                 frame: frame_number,
             })
             .collect();
-        // Edits no longer shown are forgotten.
-        self.developed.retain(|(made_for, _)| wanted.contains(made_for));
+        // Edits no longer shown are forgotten, at either scale.
+        self.developed
+            .retain(|(made_for, _, _)| wanted.contains(made_for));
 
         let mut pictures = Vec::new();
         let mut described = None;
         for (index, (edit, made_for)) in preview.edits.iter().zip(wanted).enumerate() {
-            let frame = self.developed(edit, made_for, preview.at)?;
-            let (picture, mat, how) = self.render(&frame, &preview.look)?;
+            let frame = self.developed(edit, made_for, preview.scale, preview.at)?;
+            let (picture, mat, how) = self.render(&frame, &preview.look, edit.settings.crop)?;
             pictures.push(picture);
             if index == preview.selected {
                 described = Some((frame, mat, how));
@@ -356,13 +431,23 @@ impl Developer {
         }
         let (frame, mat, mut how) = described.context("the edit to describe is not among those shown")?;
 
+        let selected = &preview.edits[preview.selected];
+        let area = selected.settings.crop.area(frame.width, frame.height);
+        let histogram = Box::new(look::histogram(&crop::cut(&frame.image, frame.width, area)));
+        let pixel_scale = match preview.scale {
+            Scale::Full => 1.0,
+            Scale::Preview => {
+                let full = self.previews.full_longest(&selected.settings);
+                full as f64 / frame.width.max(frame.height) as f64
+            }
+        };
         if showing.photo_beside && preview.edits.len() == 1 {
-            let edit = &preview.edits[0];
-            let (scene, _) =
-                self.previews
-                    .scene(edit.white, edit.settings.stock.balance_kelvin, preview.at)?;
+            let (scene, _) = self.scene(selected, preview.scale, preview.at)?;
             pictures = vec![side_by_side(&original(&scene), &pictures[0], mat)];
             how = format!("the photo on the left · {how}");
+        }
+        if preview.scale == Scale::Full {
+            how = format!("{how} · at full size");
         }
 
         let report = &frame.report;
@@ -385,22 +470,26 @@ impl Developer {
             mat,
             status,
             raw: self.previews.raw,
+            pixel_scale,
+            histogram,
         })
     }
 
-    /// `edit` developed at preview size, in Display P3, with its negative
-    /// if `made_for` asks; for a clip, the frame at `at` seconds. It is
-    /// developed again only when it changes.
-    fn developed(&mut self, edit: &Edit, made_for: DevelopedFor, at: f64) -> Result<Rc<Developed>> {
-        if let Some((_, frame)) = self.developed.iter().find(|(made, _)| *made == made_for) {
+    /// `edit` developed at `scale`, in Display P3, with its negative if
+    /// `made_for` asks; for a clip, the frame at `at` seconds. It is
+    /// developed again only when it changes. It is not cropped.
+    fn developed(&mut self, edit: &Edit, made_for: DevelopedFor, scale: Scale, at: f64) -> Result<Rc<Frame>> {
+        let kept = self
+            .developed
+            .iter()
+            .find(|(made, kept_scale, _)| *made == made_for && *kept_scale == scale);
+        if let Some((_, _, frame)) = kept {
             return Ok(frame.clone());
         }
         let mut settings = edit.settings.clone();
         settings.paper_colour = ColourSpace::DisplayP3;
         settings.negative = made_for.negative;
-        let (scene, frame) = self
-            .previews
-            .scene(edit.white, settings.stock.balance_kelvin, at)?;
+        let (scene, frame) = self.scene(edit, scale, at)?;
         // A photo is frame 0 of a clip that doesn't weave or flicker.
         let frame_settings = gate::frame_settings(&settings, frame);
         let mut developed = develop::develop(&self.gpu, &mut self.models, &scene, &frame_settings)?;
@@ -412,26 +501,40 @@ impl Developer {
             };
             developed.image = gate::projected(&developed.image, size, size, offset);
         }
-        let frame = Rc::new(developed);
-        self.developed.push((made_for, frame.clone()));
+        let frame = Rc::new(Frame::new(developed));
+        self.developed.push((made_for, scale, frame.clone()));
         Ok(frame)
     }
 
-    /// The picture `look` asks for from a developed frame, with the mat to
-    /// put around it and how the status line describes it.
-    fn render(&mut self, frame: &Developed, look: &Look) -> Result<(LinearImage, [f32; 3], String)> {
+    /// The photo, or the clip's frame at `at` seconds, at `scale`, decoded
+    /// with `edit`'s white balance, with the frame's number (0 for a
+    /// photo).
+    fn scene(&mut self, edit: &Edit, scale: Scale, at: f64) -> Result<(Rc<Scene>, u64)> {
+        let kelvin = edit.settings.stock.balance_kelvin;
+        match scale {
+            Scale::Preview => self.previews.scene(edit.white, kelvin, at),
+            Scale::Full => self.previews.full_scene(edit.white, kelvin, at, &edit.settings),
+        }
+    }
+
+    /// The picture `look` asks for from a developed frame, cut to `crop`,
+    /// with the mat to put around it and how the status line describes it.
+    fn render(&mut self, frame: &Frame, look: &Look, crop: Crop) -> Result<(LinearImage, [f32; 3], String)> {
+        let area = crop.area(frame.width, frame.height);
         if look.showing.picture == Picture::Negative {
             let negative = frame
                 .negative
                 .as_ref()
                 .context("the negative was not developed")?;
-            let image = encoded_srgb(negative, frame.width, frame.height);
+            let negative = crop::cut(negative, frame.width, area);
+            let image = encoded_srgb(&negative, area.width, area.height);
             return Ok((
                 image,
                 [MAT_REFLECTANCE; 3],
                 "the negative on a light table".to_owned(),
             ));
         }
+        let print = crop::cut(&frame.image, frame.width, area);
         let rendered = match (&look.screen, frame.printed, look.showing.on_paper) {
             (Some(screen), Printing::Paper, true) => {
                 let illuminance = look.lux.unwrap_or(appearance::PRINT_ILLUMINANCE);
@@ -441,13 +544,13 @@ impl Developer {
                     headroom: screen.headroom,
                     surround: look.surround,
                 });
-                let print = view::on_paper(&frame.image, frame.width, frame.height, lut, look.showing.border);
+                let print = view::on_paper(&print, area.width, area.height, lut, look.showing.border);
                 let mat = lut.apply([view::srgb_encode(MAT_REFLECTANCE); 3]);
                 let how = format!("as on paper under {illuminance:.0} lux, {}", screen.description);
                 (print, mat, how)
             }
             _ => (
-                as_file(frame),
+                as_file(&print, area.width, area.height, frame.colour),
                 [MAT_REFLECTANCE; 3],
                 "as the file will hold it".to_owned(),
             ),
@@ -479,7 +582,7 @@ impl Developer {
         let stock = save.settings.stock;
         let saved = decode::load(&self.previews.input, save.white, stock.balance_kelvin)
             .and_then(|scene| develop::develop(&self.gpu, &mut self.models, &scene, &save.settings))
-            .and_then(|frame| image_file::save_print(&save.path, &frame, stock));
+            .and_then(|frame| image_file::save_print(&save.path, &frame, stock, save.settings.crop));
         Finished::Save {
             saved,
             took: started.elapsed(),
@@ -487,12 +590,13 @@ impl Developer {
     }
 }
 
-/// A developed print as its file will hold it, in linear Display P3.
-fn as_file(frame: &Developed) -> LinearImage {
-    let mut pixels = Vec::with_capacity(frame.image.len());
-    for [red, green, blue, _] in frame.image.as_chunks::<4>().0 {
+/// A developed print, RGBA encoded with the sRGB curve in `colour`, as its
+/// file will hold it, in linear Display P3.
+fn as_file(print: &[f32], width: usize, height: usize, colour: ColourSpace) -> LinearImage {
+    let mut pixels = Vec::with_capacity(print.len());
+    for [red, green, blue, _] in print.as_chunks::<4>().0 {
         let linear = [red, green, blue].map(|&encoded| appearance::srgb_decode(encoded as f64) as f32);
-        let p3 = match frame.colour {
+        let p3 = match colour {
             ColourSpace::DisplayP3 => linear,
             ColourSpace::Srgb => spectral::multiply(&LINEAR_SRGB_TO_LINEAR_P3, linear),
         };
@@ -500,8 +604,8 @@ fn as_file(frame: &Developed) -> LinearImage {
     }
     LinearImage {
         pixels,
-        width: frame.width,
-        height: frame.height,
+        width,
+        height,
     }
 }
 
@@ -570,6 +674,9 @@ struct Previews {
     scenes: HashMap<(Option<u32>, u64), Rc<Scene>>,
     /// Whether the photo is a RAW file, as the first decode found.
     raw: bool,
+    /// The longer side of the photo as decoded at its own size, in pixels.
+    /// A clip's frames are as long as the clip is wide or high.
+    longest: usize,
 }
 
 impl Previews {
@@ -581,6 +688,7 @@ impl Previews {
         };
         Ok(Previews {
             raw: clip.is_none(),
+            longest: clip.as_ref().map_or(0, |clip| clip.width.max(clip.height)),
             input,
             clip,
             scenes: HashMap::new(),
@@ -615,12 +723,49 @@ impl Previews {
             None => decode::load(&self.input, white, film_kelvin)?,
         };
         self.raw = full.raw;
+        self.longest = full.width.max(full.height);
         // A file that turns out not to be RAW keeps its own white balance,
         // whichever was asked for.
         let white_key = if full.raw { white_key } else { None };
         let scene = Rc::new(full.downsampled(PREVIEW_PIXELS));
         self.scenes.insert((white_key, frame), scene.clone());
         Ok((scene, frame))
+    }
+
+    /// The photo at its own size, or the clip's frame at `at` seconds at
+    /// the size a render develops it with `settings`, with the frame's
+    /// number (0 for a photo). Neither is kept: they are large, and
+    /// developing them takes longer than decoding them again.
+    fn full_scene(
+        &mut self,
+        white: White,
+        film_kelvin: f32,
+        at: f64,
+        settings: &Settings,
+    ) -> Result<(Rc<Scene>, u64)> {
+        let frame = self.frame_at(at);
+        let scene = match &self.clip {
+            Some(clip) => {
+                let scene = clip.frame_at(at)?.scene;
+                let longest = video::developed_longest(clip, settings);
+                if longest < scene.width.max(scene.height) {
+                    scene.downsampled(longest)
+                } else {
+                    scene
+                }
+            }
+            None => decode::load(&self.input, white, film_kelvin)?,
+        };
+        Ok((Rc::new(scene), frame))
+    }
+
+    /// The longer side, in pixels, of the photo or clip's frame as a
+    /// full-size preview develops it with `settings`.
+    fn full_longest(&self, settings: &Settings) -> usize {
+        match &self.clip {
+            Some(clip) => video::developed_longest(clip, settings),
+            None => self.longest,
+        }
     }
 }
 
@@ -701,6 +846,7 @@ mod tests {
             negative: false,
             weave: 0.0,
             flicker: 0.0,
+            crop: crop::WHOLE,
         }
     }
 
@@ -745,6 +891,7 @@ mod tests {
                 selected: 0,
                 at: 0.0,
                 look: test_look(Picture::Print, true),
+                scale: Scale::Preview,
             });
         }
         let print = folder.join("print.jpg");
@@ -758,7 +905,7 @@ mod tests {
         let mut saves = Vec::new();
         while previews.last() != Some(&3) || saves.is_empty() {
             match worker.finished.recv_timeout(Duration::from_secs(60)).unwrap() {
-                Finished::Preview { number, shown } => {
+                Finished::Preview { number, shown, .. } => {
                     let shown = shown.unwrap();
                     // The photo and the print, side by side.
                     assert_eq!(shown.pictures.len(), 1);
@@ -802,6 +949,7 @@ mod tests {
             selected: 0,
             at: 2.0 / info.frame_rate,
             look: test_look(Picture::Print, false),
+            scale: Scale::Preview,
         });
         let Finished::Preview { shown, .. } = worker.finished.recv_timeout(Duration::from_secs(60)).unwrap()
         else {
@@ -847,6 +995,7 @@ mod tests {
             selected: 1,
             at: 0.0,
             look: test_look(Picture::Negative, true),
+            scale: Scale::Preview,
         });
 
         let Finished::Preview { shown, .. } = worker.finished.recv_timeout(Duration::from_secs(60)).unwrap()
@@ -870,6 +1019,71 @@ mod tests {
             middle_green(right),
             middle_green(left)
         );
+
+        drop(worker);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn previews_at_either_scale_are_cut_to_the_crop() {
+        let (width, height) = (2400, 1600);
+        let (folder, photo) = test_photo("worker-crop-test", width, height);
+        let mut settings = test_settings();
+        settings.crop = Crop::centred(1.0);
+        let (worker, _) = Worker::start(
+            photo,
+            Log::Auto,
+            White::Film,
+            settings.stock.balance_kelvin,
+            optics::Target::Cpu,
+        )
+        .unwrap();
+        for (number, scale) in [(1, Scale::Preview), (2, Scale::Full)] {
+            worker.preview(Preview {
+                number,
+                edits: vec![Edit {
+                    version: 1,
+                    settings: settings.clone(),
+                    white: White::Film,
+                }],
+                selected: 0,
+                at: 0.0,
+                look: test_look(Picture::Print, false),
+                scale,
+            });
+        }
+
+        let mut shown = Vec::new();
+        while shown.len() < 2 {
+            let Finished::Preview {
+                scale,
+                shown: picture,
+                ..
+            } = worker.finished.recv_timeout(Duration::from_secs(120)).unwrap()
+            else {
+                panic!("a save finished, but none was asked for");
+            };
+            shown.push((scale, picture.unwrap()));
+        }
+        let [(Scale::Preview, preview), (Scale::Full, full)] = &shown[..] else {
+            panic!(
+                "the previews came as {:?}",
+                shown.iter().map(|(scale, _)| scale).collect::<Vec<_>>()
+            );
+        };
+        // The preview is the photo scaled down to 1600 pixels across, and
+        // the square crop takes its whole height.
+        let picture = &preview.pictures[0];
+        assert_eq!((picture.width, picture.height), (1067, 1067));
+        assert!(
+            (preview.pixel_scale - 1.5).abs() < 1e-9,
+            "{}",
+            preview.pixel_scale
+        );
+        let picture = &full.pictures[0];
+        assert_eq!((picture.width, picture.height), (height, height));
+        assert_eq!(full.pixel_scale, 1.0);
+        assert!(full.status.contains("at full size"), "{}", full.status);
 
         drop(worker);
         std::fs::remove_dir_all(&folder).unwrap();

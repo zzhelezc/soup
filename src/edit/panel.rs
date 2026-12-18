@@ -1,32 +1,36 @@
-//! The editor's settings panel, down the right of its window: the settings
-//! in sections, scrolling when the window is short, above a bar with the
-//! buttons.
+//! The editor's settings panel, down the right of its window: a histogram of
+//! the print at the top, then the settings in sections that fold away,
+//! scrolling when the window is short, above a bar with the buttons. It is
+//! drawn in the manner of Lightroom Classic's Develop panel (see `look`).
 //!
-//! Each slider has its name and value above it and spans the panel, so it
-//! moves in small steps. The value can be typed, and double-clicking the name
-//! puts the slider back to soup's default.
+//! Each slider has its name to its left and its value to its right. The
+//! value can be typed, and double-clicking the name puts the slider back to
+//! soup's default.
 
 use anyhow::{Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSClickGestureRecognizer, NSColor, NSControlSize,
-    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSPopUpButton, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSResponder, NSScrollView, NSSlider, NSTextAlignment, NSTextField, NSView,
+    NSAutoresizingMaskOptions, NSButton, NSClickGestureRecognizer, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSFont, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
+    NSScrollView, NSSlider, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
+use std::cell::Cell;
+
+use super::look::{self, Histogram, Track};
 use super::worker::{Picture, Showing};
 use super::{Choices, Format, Target};
 use crate::Medium;
+use crate::crop::Crop;
 use crate::decode::White;
 use crate::develop::{Printing, Settings};
 use crate::image_file::ColourSpace;
 use crate::stock::{self, Kind};
 use crate::video;
-use crate::view;
 
 pub(super) const PANEL_WIDTH: f64 = 320.0;
 /// Height of the bar of buttons along the bottom of the panel.
@@ -34,15 +38,29 @@ const BAR_HEIGHT: f64 = 52.0;
 /// Space between the panel's edges and the controls.
 const INSET: f64 = 16.0;
 const INNER_WIDTH: f64 = PANEL_WIDTH - 2.0 * INSET;
-/// Width of the names to the left of pop-up menus.
-const LABEL_WIDTH: f64 = 96.0;
-/// Width of a slider's value, at the right above it.
-const VALUE_WIDTH: f64 = 90.0;
-
-/// How light the panel's parts are, as reflectances.
-const PANEL_GREY: f32 = 0.015;
-const BAR_GREY: f32 = 0.008;
-const LINE_GREY: f32 = 0.04;
+/// Width of the names to the left of sliders and pop-up menus, which are
+/// right-aligned against them.
+const NAME_WIDTH: f64 = 96.0;
+/// Where sliders and pop-up menus start, from the left of the controls.
+const CONTROL_LEFT: f64 = NAME_WIDTH + 8.0;
+/// Where checkboxes start, from the left of the controls.
+const CHECKBOX_LEFT: f64 = 24.0;
+/// Width of a slider's value, at its right.
+const VALUE_WIDTH: f64 = 44.0;
+/// Height of a row of settings.
+const ROW_HEIGHT: f64 = 22.0;
+/// Height of a section's band, with its name.
+const HEADER_HEIGHT: f64 = 26.0;
+/// Space above the first row of a section and below its last.
+const SECTION_PADDING: f64 = 8.0;
+/// Width of the triangle at the right of a section's band.
+const ARROW_WIDTH: f64 = 14.0;
+const OPEN_ARROW: &str = "▼";
+const FOLDED_ARROW: &str = "◀";
+/// Height of the histogram at the top of the panel, and the space around
+/// the bars in it.
+const HISTOGRAM_HEIGHT: f64 = 112.0;
+const HISTOGRAM_INSET: f64 = 10.0;
 
 /// Film formats by the long side of the frame in millimetres, which is what
 /// `--frame` takes: motion picture film, then still film.
@@ -67,6 +85,30 @@ const FORMATS: [(&str, Format); 3] = [
 /// The choices in the Show menu, in order.
 const PICTURES: [Picture; 2] = [Picture::Print, Picture::Negative];
 
+/// The Shape menu's first items, and where its list of `ASPECTS` starts.
+const WHOLE_FRAME: usize = 0;
+const FREE: usize = 1;
+const FIRST_ASPECT: usize = 2;
+
+/// The shapes the Shape menu offers after the whole frame and any shape, as
+/// their long side over their short side. The crop's long side lies along the frame's
+/// unless it is turned.
+const ASPECTS: [(&str, f32); 7] = [
+    ("3:2", 1.5),
+    ("4:3", 4.0 / 3.0),
+    ("5:4", 1.25),
+    ("1:1", 1.0),
+    ("16:9", 16.0 / 9.0),
+    ("1.85:1", 1.85),
+    ("2.39:1", 2.39),
+];
+
+/// The ends of the Warmth and Tint sliders' bands, as sRGB.
+const COOLER: [f64; 3] = [0.30, 0.45, 0.70];
+const WARMER: [f64; 3] = [0.75, 0.62, 0.30];
+const GREENER: [f64; 3] = [0.35, 0.62, 0.35];
+const MAGENTA: [f64; 3] = [0.68, 0.38, 0.65];
+
 /// The ways a negative can be printed, as the Printed menu lists them.
 const PRINTINGS: [(&str, Printing); 3] = [
     ("On colour paper", Printing::Paper),
@@ -87,6 +129,16 @@ pub(super) struct Controls {
     tint: Slider,
     auto_print: Retained<NSButton>,
     colour: Retained<NSPopUpButton>,
+    /// The crop's shape: the whole frame, any shape, then each of
+    /// `ASPECTS`.
+    crop: Retained<NSPopUpButton>,
+    /// Whether the crop's long side lies across the frame's.
+    turn_crop: Retained<NSButton>,
+    /// Shows the crop's rectangle on the whole frame, or the cropped print
+    /// again.
+    adjust_crop: Retained<NSButton>,
+    /// The frame's width over its height.
+    frame_aspect: f64,
     /// How much a clip's frames weave and flicker; photos have neither.
     weave: Option<Slider>,
     flicker: Option<Slider>,
@@ -100,6 +152,12 @@ pub(super) struct Controls {
     format: Retained<NSPopUpButton>,
     negative: Retained<NSButton>,
     clip_boost: Slider,
+    sections: Vec<Section>,
+    /// The view the sections are stacked in, which scrolls.
+    document: Retained<FlippedView>,
+    histogram: Retained<NSView>,
+    /// The whole panel, hidden while the picture fills the window.
+    panel: Retained<NSView>,
     /// Spins while the worker is developing.
     spinner: Retained<NSProgressIndicator>,
     /// Saves a copy of a photo, or renders a clip, or stops the render.
@@ -110,7 +168,8 @@ pub(super) struct Controls {
 impl Controls {
     /// Builds the panel down the right of `content`, set to `choices` and
     /// `showing`, with sliders that reset to `defaults`, for a photo or a
-    /// clip.
+    /// clip whose width over its height is `aspect`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         mtm: MainThreadMarker,
         content: &NSView,
@@ -119,26 +178,50 @@ impl Controls {
         showing: Showing,
         defaults: &Settings,
         medium: Medium,
+        aspect: f64,
     ) -> Result<Controls> {
         let bounds = content.bounds();
-        let panel = plain_view(
+        let height = bounds.size.height;
+        let panel = look::grey_view(
             mtm,
-            rect(
-                bounds.size.width - PANEL_WIDTH,
-                0.0,
-                PANEL_WIDTH,
-                bounds.size.height,
-            ),
-            PANEL_GREY,
-        )?;
+            rect(bounds.size.width - PANEL_WIDTH, 0.0, PANEL_WIDTH, height),
+            look::PANEL,
+        );
         panel.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         content.addSubview(&panel);
 
+        let histogram_back = look::grey_view(
+            mtm,
+            rect(0.0, height - HISTOGRAM_HEIGHT, PANEL_WIDTH, HISTOGRAM_HEIGHT),
+            look::HISTOGRAM_BACK,
+        );
+        histogram_back.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        panel.addSubview(&histogram_back);
+        let histogram = look::grey_view(
+            mtm,
+            rect(
+                HISTOGRAM_INSET,
+                HISTOGRAM_INSET,
+                PANEL_WIDTH - 2.0 * HISTOGRAM_INSET,
+                HISTOGRAM_HEIGHT - 2.0 * HISTOGRAM_INSET,
+            ),
+            look::HISTOGRAM_BACK,
+        );
+        histogram.setToolTip(Some(&NSString::from_str(
+            "How much of the print is at each level of red, green and blue, from black at the left to white at the right",
+        )));
+        histogram_back.addSubview(&histogram);
+
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(0.0, BAR_HEIGHT, PANEL_WIDTH, bounds.size.height - BAR_HEIGHT),
+            rect(
+                0.0,
+                BAR_HEIGHT,
+                PANEL_WIDTH,
+                height - BAR_HEIGHT - HISTOGRAM_HEIGHT,
+            ),
         );
         scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         scroll.setHasVerticalScroller(true);
@@ -147,8 +230,9 @@ impl Controls {
         let document = FlippedView::new(mtm, rect(0.0, 0.0, PANEL_WIDTH, 0.0));
         let mut layout = Layout {
             mtm,
-            view: &document,
+            document: &document,
             target,
+            sections: Vec::new(),
             y: 0.0,
             tags: 0,
         };
@@ -180,6 +264,7 @@ impl Controls {
             Unit::Stops,
             settings.exposure_stops,
             defaults.exposure_stops,
+            Track::Plain,
         );
         let push = layout.slider(
             "Push or pull",
@@ -187,6 +272,7 @@ impl Controls {
             Unit::Stops,
             settings.push_stops,
             defaults.push_stops,
+            Track::Plain,
         );
         let white_index = usize::from(choices.white == White::AsShot);
         let white = layout.popup(
@@ -204,6 +290,7 @@ impl Controls {
             Unit::Stops,
             settings.print_stops,
             defaults.print_stops,
+            Track::Plain,
         );
         let print_contrast = layout.slider(
             "Print contrast",
@@ -211,6 +298,7 @@ impl Controls {
             Unit::Times,
             settings.print_contrast,
             defaults.print_contrast,
+            Track::Plain,
         );
         let warmth = layout.slider(
             "Warmth",
@@ -218,6 +306,10 @@ impl Controls {
             Unit::Points,
             settings.warmth,
             defaults.warmth,
+            Track::Shaded {
+                left: COOLER,
+                right: WARMER,
+            },
         );
         let tint = layout.slider(
             "Tint",
@@ -225,6 +317,10 @@ impl Controls {
             Unit::Points,
             settings.tint,
             defaults.tint,
+            Track::Shaded {
+                left: GREENER,
+                right: MAGENTA,
+            },
         );
         let metering = match medium {
             Medium::Photo => "The lab meters each frame",
@@ -248,6 +344,7 @@ impl Controls {
                     Unit::Times,
                     settings.weave,
                     defaults.weave,
+                    Track::Plain,
                 );
                 let flicker = layout.slider(
                     "Flicker",
@@ -255,10 +352,26 @@ impl Controls {
                     Unit::Times,
                     settings.flicker,
                     defaults.flicker,
+                    Track::Plain,
                 );
                 (Some(weave), Some(flicker))
             }
         };
+
+        layout.section("Crop");
+        let mut crops: Vec<String> = vec!["Whole frame".into(), "Free".into()];
+        crops.extend(ASPECTS.iter().map(|(name, _)| (*name).to_owned()));
+        let crop = layout.popup("Shape", &crops, WHOLE_FRAME);
+        let turn_crop = layout.checkbox("Turn the crop", false);
+        let adjust_crop = layout.button(
+            "Adjust crop",
+            sel!(adjustCrop:),
+            "Shows the crop on the whole frame, to move and resize (⌘R, or R on the picture)",
+        );
+        let crop_note = layout.note();
+        crop_note.setStringValue(&NSString::from_str(
+            "Drag the crop's corners or edges to resize it, and inside it to move it.",
+        ));
 
         layout.section("Preview");
         let picture = layout.popup(
@@ -289,12 +402,11 @@ impl Controls {
             Unit::Times,
             settings.clip_boost,
             defaults.clip_boost,
+            Track::Plain,
         );
 
-        document.setFrameSize(CGSize {
-            width: PANEL_WIDTH,
-            height: layout.y + INSET,
-        });
+        layout.end_section();
+        let sections = layout.sections;
         scroll.setDocumentView(Some(&document));
         panel.addSubview(&scroll);
 
@@ -312,6 +424,10 @@ impl Controls {
             tint,
             auto_print,
             colour,
+            crop,
+            turn_crop,
+            adjust_crop,
+            frame_aspect: aspect,
             weave,
             flicker,
             picture,
@@ -323,10 +439,16 @@ impl Controls {
             format,
             negative,
             clip_boost,
+            sections,
+            document,
+            histogram,
+            panel,
             spinner,
             save,
             medium,
         };
+        controls.stack_sections();
+        controls.show_crop(settings.crop);
         controls.set_rendering(false);
         // Fill in the sliders' values.
         for slider in controls.sliders() {
@@ -378,6 +500,24 @@ impl Controls {
         } else {
             ColourSpace::DisplayP3
         };
+        // The crop's place and size are set by dragging its rectangle, not
+        // here.
+        let crop = &mut settings.crop;
+        crop.aspect = match selected(&self.crop) {
+            WHOLE_FRAME => None,
+            // Any shape: the one dragged so far, or to start with the
+            // frame's.
+            FREE => Some(crop.aspect.unwrap_or(self.frame_aspect as f32)),
+            index => {
+                let long_over_short = ASPECTS[index - FIRST_ASPECT].1;
+                let landscape = self.frame_aspect >= 1.0;
+                if landscape != is_on(&self.turn_crop) {
+                    Some(long_over_short)
+                } else {
+                    Some(1.0 / long_over_short)
+                }
+            }
+        };
         settings.clip_boost = self.clip_boost.read();
         if let Some(weave) = &self.weave {
             settings.weave = weave.read();
@@ -418,6 +558,7 @@ impl Controls {
         set_on(&self.auto_print, settings.auto_print);
         self.colour
             .selectItemAtIndex(isize::from(settings.paper_colour == ColourSpace::Srgb));
+        self.show_crop(settings.crop);
         self.clip_boost.set(settings.clip_boost as f64);
         if let Some(weave) = &self.weave {
             weave.set(settings.weave as f64);
@@ -425,6 +566,101 @@ impl Controls {
         if let Some(flicker) = &self.flicker {
             flicker.set(settings.flicker as f64);
         }
+    }
+
+    /// Sets the crop's controls to `crop`. A crop of none of the shapes
+    /// listed shows as Free.
+    fn show_crop(&self, crop: Crop) {
+        let Some(aspect) = crop.aspect else {
+            self.crop.selectItemAtIndex(WHOLE_FRAME as isize);
+            set_on(&self.turn_crop, false);
+            return;
+        };
+        let (index, off_by) = nearest(aspect.max(1.0 / aspect));
+        if off_by > ASPECT_TOLERANCE {
+            self.crop.selectItemAtIndex(FREE as isize);
+            return;
+        }
+        self.crop.selectItemAtIndex((FIRST_ASPECT + index) as isize);
+        // A square crop is never turned.
+        let along = if self.frame_aspect >= 1.0 {
+            aspect >= 1.0
+        } else {
+            aspect <= 1.0
+        };
+        set_on(&self.turn_crop, !along);
+    }
+
+    /// Whether the crop may take any shape.
+    pub(super) fn crop_is_free(&self) -> bool {
+        selected(&self.crop) == FREE
+    }
+
+    /// Lets the crop take any shape, as when the whole frame's edges are
+    /// dragged.
+    pub(super) fn choose_free_crop(&self) {
+        self.crop.selectItemAtIndex(FREE as isize);
+        self.turn_crop.setEnabled(false);
+    }
+
+    /// Says whether the crop's rectangle is shown on the whole frame.
+    pub(super) fn set_cropping(&self, cropping: bool) {
+        let title = if cropping { "Done" } else { "Adjust crop" };
+        self.adjust_crop.setTitle(&NSString::from_str(title));
+    }
+
+    /// Folds away the section whose band is `header`, or opens it.
+    pub(super) fn toggle_section(&self, header: &NSView) {
+        let clicked = self
+            .sections
+            .iter()
+            .find(|section| std::ptr::eq(&*section.header, header));
+        if let Some(section) = clicked {
+            section.open.set(!section.open.get());
+            self.stack_sections();
+        }
+    }
+
+    /// Places each section's band, and its settings under it if it is
+    /// open, from the top of the panel down.
+    fn stack_sections(&self) {
+        let mut y = 0.0;
+        for section in &self.sections {
+            section.header.setFrame(rect(0.0, y, PANEL_WIDTH, HEADER_HEIGHT));
+            y += HEADER_HEIGHT;
+            let open = section.open.get();
+            section.body.setHidden(!open);
+            let arrow = if open { OPEN_ARROW } else { FOLDED_ARROW };
+            section.arrow.setStringValue(&NSString::from_str(arrow));
+            if open {
+                section.body.setFrame(rect(0.0, y, PANEL_WIDTH, section.height));
+                y += section.height;
+            }
+        }
+        self.document.setFrameSize(CGSize {
+            width: PANEL_WIDTH,
+            height: y,
+        });
+    }
+
+    /// Draws `histogram` at the top of the panel.
+    pub(super) fn show_histogram(&self, histogram: &Histogram) {
+        let size = self.histogram.frame().size;
+        let scale = self
+            .histogram
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        let image = look::histogram_image(
+            histogram,
+            (size.width * scale).round() as usize,
+            (size.height * scale).round() as usize,
+        );
+        look::set_contents(&self.histogram, image.as_deref());
+    }
+
+    /// Hides the panel, or shows it again.
+    pub(super) fn set_hidden(&self, hidden: bool) {
+        self.panel.setHidden(hidden);
     }
 
     /// Whether compare mode is on.
@@ -463,6 +699,10 @@ impl Controls {
         self.on_paper.setEnabled(paper && print);
         self.border.setEnabled(paper && print && showing.on_paper);
         self.white.setEnabled(raw);
+        // Only a listed shape can be turned.
+        self.turn_crop.setEnabled(selected(&self.crop) >= FIRST_ASPECT);
+        // Two edits side by side are only ever shown cropped.
+        self.adjust_crop.setEnabled(!self.comparing());
         // Two edits fill the window without it.
         self.photo_beside.setEnabled(!self.comparing());
     }
@@ -505,10 +745,10 @@ fn bar(
     panel: &NSView,
     target: &Target,
 ) -> Result<(Retained<NSProgressIndicator>, Retained<NSButton>)> {
-    let bar = plain_view(mtm, rect(0.0, 0.0, PANEL_WIDTH, BAR_HEIGHT), BAR_GREY)?;
+    let bar = look::grey_view(mtm, rect(0.0, 0.0, PANEL_WIDTH, BAR_HEIGHT), look::BAND);
     bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxYMargin);
     panel.addSubview(&bar);
-    let line = plain_view(mtm, rect(0.0, BAR_HEIGHT - 1.0, PANEL_WIDTH, 1.0), LINE_GREY)?;
+    let line = look::grey_view(mtm, rect(0.0, BAR_HEIGHT - 1.0, PANEL_WIDTH, 1.0), look::LINE);
     bar.addSubview(&line);
 
     let spinner_size = 16.0;
@@ -542,7 +782,7 @@ fn bar(
     let left = INSET + spinner_size + 8.0;
     let gap = 6.0;
     let width = (PANEL_WIDTH - INSET - left - gap * (buttons.len() - 1) as f64) / buttons.len() as f64;
-    let height = 28.0;
+    let height = 24.0;
     let mut save = None;
     for (index, (title, action, tip)) in buttons.into_iter().enumerate() {
         let button = button(mtm, target, title, action, tip);
@@ -553,8 +793,9 @@ fn bar(
             height,
         ));
         bar.addSubview(&button);
-        if action == sel!(save:) {
-            button.setBezelColor(Some(&NSColor::controlAccentColor()));
+        let main = action == sel!(save:);
+        look::flat_button(&button, main);
+        if main {
             save = Some(button);
         }
     }
@@ -611,6 +852,17 @@ enum Unit {
     Points,
 }
 
+impl Unit {
+    /// What the unit is called, for a slider's tooltip.
+    fn name(self) -> &'static str {
+        match self {
+            Unit::Stops => "stops",
+            Unit::Times => "multiples of normal",
+            Unit::Points => "printer points",
+        }
+    }
+}
+
 /// A slider's range and the steps it snaps to.
 struct Range {
     min: f64,
@@ -629,9 +881,9 @@ impl Slider {
     fn read(&self) -> f32 {
         let value = (self.slider.doubleValue() / self.step).round() * self.step;
         let text = match self.unit {
-            Unit::Stops => format!("{value:+.1} stops"),
+            Unit::Stops => format!("{value:+.1}"),
             Unit::Times => format!("{value:.2}×"),
-            Unit::Points => format!("{value:+.0} points"),
+            Unit::Points => format!("{value:+.0}"),
         };
         self.value.setStringValue(&NSString::from_str(&text));
         value as f32
@@ -690,12 +942,28 @@ impl FlippedView {
     }
 }
 
-/// Lays out the settings from the top down, in a flipped view.
+/// One of the panel's sections: its name on a band, which folds it away or
+/// opens it when clicked, and the settings under it.
+pub(super) struct Section {
+    header: Retained<NSView>,
+    /// The triangle at the right of the name, pointing down when the
+    /// section is open and left when it is folded.
+    arrow: Retained<NSTextField>,
+    body: Retained<FlippedView>,
+    /// The height of the settings, in points.
+    height: f64,
+    open: Cell<bool>,
+}
+
+/// Lays out the settings from the top down, section by section, in a
+/// flipped view.
 struct Layout<'a> {
     mtm: MainThreadMarker,
-    view: &'a NSView,
+    document: &'a NSView,
     target: &'a Target,
-    /// Where the next row's top goes, from the top.
+    sections: Vec<Section>,
+    /// Where the next row's top goes, from the top of the current
+    /// section's settings.
     y: f64,
     /// The last tag given to a slider.
     tags: isize,
@@ -708,54 +976,97 @@ impl Layout<'_> {
         rect(INSET + x, self.y + down, width, height)
     }
 
+    /// Adds `view` at `frame` to the current section.
     fn add(&self, view: &NSView, frame: CGRect) {
         view.setFrame(frame);
-        self.view.addSubview(view);
-    }
-
-    fn label(&self, text: &str, font: Retained<NSFont>, grey: f64) -> Retained<NSTextField> {
-        let label = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
-        label.setTextColor(Some(&NSColor::colorWithWhite_alpha(grey, 1.0)));
-        label.setFont(Some(&font));
-        label
-    }
-
-    /// A section's heading, with a line above it unless it is the first.
-    fn section(&mut self, title: &str) {
-        if self.y > 0.0 {
-            self.y += 10.0;
-            if let Ok(line) = plain_view(self.mtm, self.frame(0.0, 0.0, INNER_WIDTH, 1.0), LINE_GREY) {
-                self.view.addSubview(&line);
-            }
+        if let Some(section) = self.sections.last() {
+            section.body.addSubview(view);
         }
-        self.y += 14.0;
-        let heading = self.label(&title.to_uppercase(), NSFont::boldSystemFontOfSize(10.5), 0.55);
-        self.add(&heading, self.frame(0.0, 0.0, INNER_WIDTH, 14.0));
-        self.y += 24.0;
     }
 
+    /// Starts a section called `title`. Its name sits at the right of its
+    /// band, before the triangle.
+    fn section(&mut self, title: &str) {
+        self.end_section();
+        let header = look::grey_view(self.mtm, rect(0.0, 0.0, PANEL_WIDTH, HEADER_HEIGHT), look::BAND);
+        let line = look::grey_view(self.mtm, rect(0.0, 0.0, PANEL_WIDTH, 1.0), look::LINE);
+        header.addSubview(&line);
+        let name = look::label(self.mtm, title, look::VALUE);
+        name.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        name.setAlignment(NSTextAlignment::Right);
+        name.setFrame(rect(INSET, 5.0, INNER_WIDTH - ARROW_WIDTH, 16.0));
+        header.addSubview(&name);
+        let arrow = look::label(self.mtm, OPEN_ARROW, look::LABEL);
+        arrow.setAlignment(NSTextAlignment::Right);
+        arrow.setFrame(rect(PANEL_WIDTH - INSET - ARROW_WIDTH, 5.0, ARROW_WIDTH, 16.0));
+        header.addSubview(&arrow);
+        // SAFETY: the target is an object with the `toggleSection:` method.
+        let click = unsafe {
+            NSClickGestureRecognizer::initWithTarget_action(
+                NSClickGestureRecognizer::alloc(self.mtm),
+                Some(self.target),
+                Some(sel!(toggleSection:)),
+            )
+        };
+        header.addGestureRecognizer(&click);
+        let body = FlippedView::new(self.mtm, rect(0.0, 0.0, PANEL_WIDTH, 0.0));
+        self.document.addSubview(&header);
+        self.document.addSubview(&body);
+        self.sections.push(Section {
+            header,
+            arrow,
+            body,
+            height: 0.0,
+            open: Cell::new(true),
+        });
+        self.y = SECTION_PADDING;
+    }
+
+    /// Records the height of the current section's settings.
+    fn end_section(&mut self) {
+        if let Some(section) = self.sections.last_mut() {
+            section.height = self.y + SECTION_PADDING;
+        }
+    }
+
+    /// A row with `title` in the names' column and a pop-up menu of `items`
+    /// beside it.
     fn popup(&mut self, title: &str, items: &[String], selected: usize) -> Retained<NSPopUpButton> {
-        let name = self.label(title, NSFont::systemFontOfSize(12.0), 0.85);
-        self.add(&name, self.frame(0.0, 4.0, LABEL_WIDTH, 17.0));
-        let frame = self.frame(LABEL_WIDTH - 3.0, 0.0, INNER_WIDTH - LABEL_WIDTH + 6.0, 25.0);
+        let name = look::label(self.mtm, title, look::LABEL);
+        name.setAlignment(NSTextAlignment::Right);
+        self.add(&name, self.frame(0.0, 4.0, NAME_WIDTH, 15.0));
+        let frame = self.frame(CONTROL_LEFT - 4.0, 0.0, INNER_WIDTH - CONTROL_LEFT + 4.0, 22.0);
         let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), frame, false);
         for item in items {
             popup.addItemWithTitle(&NSString::from_str(item));
         }
         popup.selectItemAtIndex(selected as isize);
+        look::plain_popup(&popup);
         self.connect_popup(&popup, sel!(changed:));
         self.add(&popup, frame);
-        self.y += 32.0;
+        self.y += ROW_HEIGHT + 2.0;
         popup
     }
 
-    fn slider(&mut self, title: &str, range: Range, unit: Unit, value: f32, default: f32) -> Slider {
+    /// A row with `title` in the names' column, a slider, and its value at
+    /// the right, which can be typed.
+    fn slider(
+        &mut self,
+        title: &str,
+        range: Range,
+        unit: Unit,
+        value: f32,
+        default: f32,
+        track: Track,
+    ) -> Slider {
         self.tags += 1;
         let tag = self.tags;
 
-        let name = self.label(title, NSFont::systemFontOfSize(12.0), 0.85);
+        let name = look::label(self.mtm, title, look::LABEL);
+        name.setAlignment(NSTextAlignment::Right);
         name.setTag(tag);
-        name.setToolTip(Some(&NSString::from_str("Double-click to reset")));
+        let tip = format!("In {}. Double-click to reset.", unit.name());
+        name.setToolTip(Some(&NSString::from_str(&tip)));
         // SAFETY: the target is an object with the `resetSlider:` method.
         let reset = unsafe {
             NSClickGestureRecognizer::initWithTarget_action(
@@ -766,7 +1077,18 @@ impl Layout<'_> {
         };
         reset.setNumberOfClicksRequired(2);
         name.addGestureRecognizer(&reset);
-        self.add(&name, self.frame(0.0, 0.0, INNER_WIDTH - VALUE_WIDTH, 17.0));
+        self.add(&name, self.frame(0.0, 4.0, NAME_WIDTH, 15.0));
+
+        let slider = look::slider(
+            self.mtm,
+            track,
+            (range.min, range.max),
+            value as f64,
+            self.target,
+            sel!(changed:),
+        );
+        let slider_width = INNER_WIDTH - CONTROL_LEFT - VALUE_WIDTH - 4.0;
+        self.add(&slider, self.frame(CONTROL_LEFT, 0.0, slider_width, ROW_HEIGHT));
 
         let field = NSTextField::initWithFrame(NSTextField::alloc(self.mtm), CGRect::default());
         field.setBezeled(false);
@@ -774,8 +1096,11 @@ impl Layout<'_> {
         field.setEditable(true);
         field.setSelectable(true);
         field.setAlignment(NSTextAlignment::Right);
-        field.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        field.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.65, 1.0)));
+        field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            look::TYPE_SIZE,
+            0.0,
+        )));
+        field.setTextColor(Some(&look::grey(look::VALUE, 1.0)));
         field.setTag(tag);
         field.setToolTip(Some(&NSString::from_str("Type a value and press Return")));
         // SAFETY: the target is an object with the `typed:` method.
@@ -785,23 +1110,9 @@ impl Layout<'_> {
         }
         self.add(
             &field,
-            self.frame(INNER_WIDTH - VALUE_WIDTH, 0.0, VALUE_WIDTH, 17.0),
+            self.frame(INNER_WIDTH - VALUE_WIDTH, 4.0, VALUE_WIDTH, 15.0),
         );
-
-        // SAFETY: the target is an object with the `changed:` method.
-        let slider = unsafe {
-            NSSlider::sliderWithValue_minValue_maxValue_target_action(
-                value as f64,
-                range.min,
-                range.max,
-                Some(self.target),
-                Some(sel!(changed:)),
-                self.mtm,
-            )
-        };
-        slider.setContinuous(true);
-        self.add(&slider, self.frame(-2.0, 19.0, INNER_WIDTH + 4.0, 22.0));
-        self.y += 50.0;
+        self.y += ROW_HEIGHT;
         Slider {
             tag,
             slider,
@@ -815,26 +1126,33 @@ impl Layout<'_> {
     /// A small grey note, two lines high.
     fn note(&mut self) -> Retained<NSTextField> {
         let note = NSTextField::wrappingLabelWithString(&NSString::from_str(""), self.mtm);
-        note.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.55, 1.0)));
-        note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        self.add(&note, self.frame(0.0, 0.0, INNER_WIDTH, 30.0));
-        self.y += 34.0;
+        note.setTextColor(Some(&look::grey(look::NOTE, 1.0)));
+        note.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+        self.add(&note, self.frame(0.0, 2.0, INNER_WIDTH, 28.0));
+        self.y += 32.0;
         note
     }
 
+    /// A flat button, in the controls' column, that sends `action`.
+    fn button(&mut self, title: &str, action: Sel, tip: &str) -> Retained<NSButton> {
+        let button = button(self.mtm, self.target, title, action, tip);
+        look::flat_button(&button, false);
+        self.add(
+            &button,
+            self.frame(CONTROL_LEFT, 1.0, INNER_WIDTH - CONTROL_LEFT, 20.0),
+        );
+        self.y += ROW_HEIGHT + 4.0;
+        button
+    }
+
     fn checkbox(&mut self, title: &str, on: bool) -> Retained<NSButton> {
-        // SAFETY: the target is an object with the `changed:` method.
-        let checkbox = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str(title),
-                Some(self.target),
-                Some(sel!(changed:)),
-                self.mtm,
-            )
-        };
+        let checkbox = look::checkbox(self.mtm, title, self.target, sel!(changed:));
         set_on(&checkbox, on);
-        self.add(&checkbox, self.frame(0.0, 0.0, INNER_WIDTH, 20.0));
-        self.y += 26.0;
+        self.add(
+            &checkbox,
+            self.frame(CHECKBOX_LEFT, 1.0, INNER_WIDTH - CHECKBOX_LEFT, 18.0),
+        );
+        self.y += ROW_HEIGHT;
         checkbox
     }
 
@@ -848,21 +1166,26 @@ impl Layout<'_> {
     }
 }
 
-/// A view filled with a grey, as a reflectance.
-fn plain_view(mtm: MainThreadMarker, frame: CGRect, grey: f32) -> Result<Retained<NSView>> {
-    let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    view.setWantsLayer(true);
-    view.layer()
-        .context("a panel view has no layer")?
-        .setBackgroundColor(view::srgb_grey(grey).as_deref());
-    Ok(view)
-}
-
 fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
     CGRect {
         origin: CGPoint { x, y },
         size: CGSize { width, height },
     }
+}
+
+/// How far apart two shapes may be and still be taken as one, as long side
+/// over short.
+const ASPECT_TOLERANCE: f32 = 0.005;
+
+/// The index in `ASPECTS` of the shape nearest `long_over_short`, and how
+/// far it is from it.
+fn nearest(long_over_short: f32) -> (usize, f32) {
+    ASPECTS
+        .iter()
+        .map(|(_, aspect)| (aspect - long_over_short).abs())
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap_or((0, f32::INFINITY))
 }
 
 fn selected(popup: &NSPopUpButton) -> usize {
