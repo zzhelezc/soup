@@ -75,6 +75,7 @@ soup develop in.dng --exposure 1 --push 1     # overexpose a stop, push a stop
 soup develop in.dng -o out.tif                # 16-bit TIFF
 soup develop in.dng --negative                # also save the negative
 soup develop in.dng --print scanner           # invert like a lab scanner instead
+soup develop in.dng --print film              # print on cinema print film
 soup develop in.dng --colour srgb             # save the print in sRGB, not Display P3
 soup develop in.dng --view                    # open the print in the viewer
 soup edit in.dng                              # change settings and watch the print
@@ -126,10 +127,25 @@ paper's black. Cameras keep RAW files a stop or two under where a film
 shooter would expose a negative, so `--exposure 1` or `2` often prints
 better, just as overexposing real negative film does.
 
+`--print film` prints onto cinema print film instead, modelled on Kodak
+Vision Color Print Film 2383, the stock most films were released on before
+digital projection, and projects it with a xenon lamp. It works as the
+paper print does, with the print film's own sensitivities, dyes and curve,
+and light let through the print instead of reflected from it. Print film is
+far more contrasty than paper: its black is about 4 density units down where
+paper's is 2.4, and the steepest part of its curve rises about 4.4 in
+density per decade of exposure, against paper's 2.8. The printer is set as
+labs set it, so middle grey reaches Kodak's laboratory aim density, about
+1.0. On the screen it is a tenth of the brightness of the clear film,
+where a paper print's grey reflects 18% of the light paper white does. So a
+film print looks darker and harder than a paper print, with deeper shadows
+and denser colours, as a projected print does. This is the default for
+clips.
+
 `--print scanner` inverts the negative the way a lab scanner does instead:
 it sets the black point on the film's fog, balances the channels and prints
 through a paper-like curve. Black-and-white film prints the same way with
-either setting.
+any setting.
 
 Where the data comes from:
 
@@ -140,7 +156,9 @@ Where the data comes from:
 | printing density | SMPTE RP 180, table 1, which sets the scale of each negative dye |
 | paper dyes | Kodak Endura Premier (E-4070) |
 | paper sensitivity and curve | Kodak Endura Metallic (E-4028), the only Endura sheet found that still publishes them |
-| viewing | CIE D50 and the CIE 1931 observer |
+| print film sensitivity, dyes and curve | Kodak Vision Color Print Film 2383 (H-1-2383); its three curves fitted with logistics, within 0.1 in density |
+| print film grey | Kodak's laboratory aim density for 2383 |
+| viewing | CIE D50 for paper and a 5,500 K black body for the projector's xenon lamp, with the CIE 1931 observer |
 
 Two corrections stand in for what manufacturers build into a real negative.
 Datasheets give the three layers different Status M contrasts so that the
@@ -413,6 +431,7 @@ movie beside the clip:
 ```bash
 soup develop clip.mov                          # writes clip-portra400.mov
 soup develop clip.mov --stock vision3-500t --frame 12.52 --meter-at 4.5
+soup develop clip.mov --from 1:20 --to 1:25    # renders five seconds of it
 ```
 
 Every frame is developed on its own crystals, so the grain moves as it does
@@ -422,9 +441,36 @@ brightness doesn't pump from shot to shot as it would if each frame were
 metered. `--meter-at SECONDS` picks the frame, and `--no-auto-print` turns
 metering off, printing every frame at `--print-exposure`.
 
+`--from` and `--to` render part of a clip, to try a look without waiting
+for the whole of it. Each takes seconds (`80`) or minutes and seconds
+(`1:20`, `1:20.5`); the frame shown at `--to` is the first one left out.
+Without `--meter-at`, the lab then meters the middle of the part rendered.
+Every frame keeps its own grain, weave and flicker, so a part comes out
+exactly as it does in a render of the whole clip, and its sound is cut to
+match.
+
 The film is Super 35 unless `--frame` says otherwise: 24.89 mm on its long
 side, the frame of most cinema cameras. `--frame 12.52` is Super 16 and
 `--frame 5.79` Super 8, each with coarser grain.
+
+Film never holds quite still. Each frame weaves a little as the film moves
+in the gates of the camera, the printer and the projector: partly a slow
+drift as it wanders against the gate's edge guide, partly a jump from one
+frame to the next as the claw pulls it down. And no two frames get quite
+the same exposure, so the picture flickers. soup does both, from the seed,
+so a render can be repeated exactly:
+
+- `--weave` sets the weave as a multiple of a well-kept camera and
+  projector's, about 12 µm across the film and 8 µm along it, root mean
+  square. The weave is the same on the film whatever its size, so Super 8
+  weaves four times as much for its size as Super 35, as it does. `0`
+  holds the frames still.
+- `--flicker` sets the flicker as a multiple of about 0.03 stops of
+  exposure. `0` turns it off.
+
+Both default to 1 for clips. The frame moves as a whole, grain and all, as
+a projected print does, and the picture along the edge is repeated into the
+gap the move opens.
 
 ### Footage
 
@@ -456,9 +502,10 @@ it does in photos.
 ### Output
 
 The film is printed and saved as Rec.709 video, encoded for a BT.1886
-display (gamma 2.4), the standard for HD. `--print paper` prints onto
-paper as for photos; `--print scanner` scans the negative, as a telecine
-would. The movie keeps the clip's frame rate, its timecode start and its
+display (gamma 2.4), the standard for HD. Clips are printed on print
+film by default, so they look as a cinema print looks projected, with
+clear film as the video's white. `--print paper` prints onto paper as for
+photos; `--print scanner` scans the negative, as a telecine would. The movie keeps the clip's frame rate, its timecode start and its
 sound, which is copied across untouched. A phone clip shot upright comes
 out upright.
 
@@ -471,9 +518,14 @@ so a render cut short leaves nothing behind.
 it to a frame and set the look on that frame; the frame number and the time
 show beside it. **Render** develops every frame as `soup develop` does,
 metering the frame on screen if **The lab meters the frame on screen** is
-ticked. The status line shows the progress and the time left, and **Stop**
+ticked. To render part of the clip, drag to its first frame and click
+**Start here**, then to its last and click **End here**; **Whole clip**
+goes back to every frame. Under the time, the timeline says what a render
+will hold. The status line shows the progress and the time left, and **Stop**
 ends the render and deletes the unfinished movie. The window keeps
-responding while it renders.
+responding while it renders. **Gate weave** and **Flicker**, under
+**Motion**, set `--weave` and `--flicker`; the preview shows each frame
+moved as it will be in the render.
 
 ## Limits
 
@@ -513,13 +565,16 @@ responding while it renders.
 - **The appearance match is a model.** CAM16 predicts average observers in
   simple scenes, and soup assumes a mid-grey room around both the print and
   the screen.
-- **Video is printed on paper or scanned, not printed on print film.** A
-  cinema print goes onto print film such as Kodak 2383, which soup doesn't
-  model, so even the Vision3 stocks look as they would printed as
-  photographs or scanned.
-- **A video frame has no gate weave, flicker or dust.** Each frame sits in
-  the same place, and the only thing that changes from frame to frame is
-  the grain.
+- **The print film is one stock, read off its sheet.** Its curves were
+  read by eye from a small plot, every layer shares one curve shape, and
+  the projector's lamp is a black body rather than a measured xenon
+  spectrum. The print is shown with the clear film as white, as the eye
+  adapts to it; a dark cinema also changes how contrast looks, which soup
+  doesn't model.
+- **Weave and flicker are estimates.** Steadiness specifications give the
+  most a camera or projector may move a frame, not how much they usually
+  do, so the sizes are our estimate for well-kept equipment. Frames don't
+  turn as they weave, and there is no dust, scratches or splices.
 - **Video is darker in QuickTime than in an editor.** soup tags its movies
   Rec.709, and QuickTime Player shows Rec.709 slightly lighter than a
   BT.1886 display would, as it does for every Rec.709 movie. Final Cut Pro,

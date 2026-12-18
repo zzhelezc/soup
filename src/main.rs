@@ -64,6 +64,16 @@ enum Command {
         /// middle of the clip.
         #[arg(long, value_name = "SECONDS")]
         meter_at: Option<f64>,
+        /// For a clip: render from this time instead of the start, in
+        /// seconds or minutes and seconds (`90`, `1:30`, `1:30.5`). The lab
+        /// meters the middle of what is rendered, unless `--meter-at` says
+        /// otherwise.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        from: Option<f64>,
+        /// For a clip: render until this time instead of the end, given as
+        /// for `--from`. The frame shown at this time is not rendered.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        to: Option<f64>,
         #[command(flatten)]
         log: LogArgs,
         #[command(flatten)]
@@ -169,12 +179,13 @@ struct FilmArgs {
     /// to be. Only affects halation.
     #[arg(long, default_value_t = 4.0)]
     clip_boost: f32,
-    /// How a colour negative becomes a picture: printed onto colour paper,
-    /// or inverted by a lab scanner.
-    #[arg(long = "print", value_enum, default_value_t = develop::Printing::Paper)]
-    printing: develop::Printing,
-    /// Colour space of a print on paper. Scans and the negative are always
-    /// sRGB.
+    /// How a colour negative becomes a picture: printed onto colour paper
+    /// or cinema print film, or inverted by a lab scanner. Defaults to
+    /// paper for photos and film for clips.
+    #[arg(long = "print", value_enum)]
+    printing: Option<develop::Printing>,
+    /// Colour space of a print on paper or film. Scans and the negative are
+    /// always sRGB.
     #[arg(long, value_enum, default_value_t = image_file::ColourSpace::DisplayP3)]
     colour: image_file::ColourSpace,
     /// Stops of exposure added when printing.
@@ -187,6 +198,16 @@ struct FilmArgs {
     /// the negative and correcting the print the way a lab does.
     #[arg(long)]
     no_auto_print: bool,
+    /// For a clip: how much the frames weave, as the film moves in the
+    /// camera, printer and projector gates. 1 is a well-kept camera and
+    /// projector, about 12 µm on the film; 0 holds the frames still.
+    /// Defaults to 1.
+    #[arg(long)]
+    weave: Option<f32>,
+    /// For a clip: how much each frame's exposure flickers. 1 is a
+    /// well-kept camera, about 0.03 stops; 0 turns it off. Defaults to 1.
+    #[arg(long)]
+    flicker: Option<f32>,
     /// Where the halation and inhibition networks run.
     #[arg(long, value_enum, default_value_t = optics::Target::NeuralEngine)]
     optics: optics::Target,
@@ -216,9 +237,9 @@ impl FilmArgs {
         negative: Negative,
         medium: Medium,
     ) -> Settings {
-        let frame = match medium {
-            Medium::Photo => 36.0,
-            Medium::Video => video::SUPER_35_MM,
+        let (frame, printing, unsteadiness) = match medium {
+            Medium::Photo => (36.0, develop::Printing::Paper, 0.0),
+            Medium::Video => (video::SUPER_35_MM, develop::Printing::Film, 1.0),
         };
         Settings {
             stock,
@@ -230,9 +251,11 @@ impl FilmArgs {
             print_stops: self.print_exposure,
             print_contrast: self.print_contrast,
             auto_print: !self.no_auto_print,
-            printing: self.printing,
+            printing: self.printing.unwrap_or(printing),
             paper_colour: self.colour,
             negative: negative == Negative::Save,
+            weave: self.weave.unwrap_or(unsteadiness),
+            flicker: self.flicker.unwrap_or(unsteadiness),
         }
     }
 }
@@ -246,6 +269,8 @@ fn main() -> Result<()> {
             negative,
             view,
             meter_at,
+            from,
+            to,
             log,
             film,
             viewing,
@@ -254,6 +279,8 @@ fn main() -> Result<()> {
             let clips = Clips {
                 log: log.log,
                 meter_at,
+                from,
+                to,
             };
             let prints = develop_roll(&inputs, output.as_deref(), negative, &film, clips)?;
             if view {
@@ -344,8 +371,12 @@ enum Negative {
 struct Clips {
     log: video::Log,
     /// Seconds from the start of the frame the lab meters, or None for the
-    /// middle.
+    /// middle of what is rendered.
     meter_at: Option<f64>,
+    /// Seconds from the start to render from and until, or None for the
+    /// start and the end.
+    from: Option<f64>,
+    to: Option<f64>,
 }
 
 /// Develops every input in turn, saving each print as it finishes. A frame
@@ -486,6 +517,7 @@ fn develop_clip(
         );
     }
     let clip = video::Clip::open(input, clips.log)?;
+    let span = clip.span(clips.from, clips.to)?;
     let settings = film.settings(stock, seed, Negative::Skip, Medium::Video);
     eprintln!(
         "{} on {} ({}x{}, {} frames at {:.3} fps, {}, seed {seed})",
@@ -497,7 +529,18 @@ fn develop_clip(
         clip.frame_rate,
         clip.footage.describe(),
     );
-    let at = clips.meter_at.unwrap_or(clip.duration() / 2.0);
+    if span != clip.whole() {
+        eprintln!(
+            "  render      frames {} to {} of {}, {:.2} s to {:.2} s",
+            span.first + 1,
+            span.last + 1,
+            clip.frames,
+            span.first as f64 / clip.frame_rate,
+            (span.last + 1) as f64 / clip.frame_rate,
+        );
+    }
+    let middle = (span.first + span.last) as f64 / 2.0 / clip.frame_rate;
+    let at = clips.meter_at.unwrap_or(middle);
     let printing = video::lock_print(gpu, models, &clip, &settings, at)?;
     if settings.auto_print {
         eprintln!(
@@ -505,7 +548,7 @@ fn develop_clip(
             printing.print_stops - settings.print_stops
         );
     }
-    let rendered = video::render(gpu, models, &clip, &printing, path, |progress| {
+    let rendered = video::render(gpu, models, &clip, span, &printing, path, |progress| {
         eprint!(
             "\r  develop     frame {} of {}, {} left   ",
             progress.done,
@@ -566,6 +609,27 @@ fn random_seed() -> u32 {
         .map(|elapsed| elapsed.subsec_nanos())
         .unwrap_or(0);
     film::hash(nanos ^ std::process::id())
+}
+
+/// Parses a time as seconds (`90`) or minutes and seconds (`1:30`,
+/// `1:30.5`).
+fn parse_time(text: &str) -> Result<f64, String> {
+    let (minutes, seconds) = match text.split_once(':') {
+        Some((minutes, seconds)) => {
+            let minutes: u32 = minutes
+                .parse()
+                .map_err(|_| format!("{minutes} is not a number of minutes"))?;
+            (minutes, seconds)
+        }
+        None => (0, text),
+    };
+    let seconds: f64 = seconds
+        .parse()
+        .map_err(|_| format!("{seconds} is not a number of seconds"))?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(format!("{text} is not a time"));
+    }
+    Ok(f64::from(minutes) * 60.0 + seconds)
 }
 
 fn parse_point(text: &str) -> Result<(f32, f32), String> {

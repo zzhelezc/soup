@@ -7,6 +7,7 @@
 //! primaries (see `footage`).
 
 mod footage;
+pub mod gate;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -110,6 +111,24 @@ pub struct Frame {
     pub scene: Scene,
 }
 
+/// The frames of a clip to render, counted from 0 at its first frame:
+/// from `first` up to and including `last`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Span {
+    pub first: u64,
+    pub last: u64,
+}
+
+impl Span {
+    pub fn frames(&self) -> u64 {
+        self.last - self.first + 1
+    }
+
+    pub fn contains(&self, index: u64) -> bool {
+        (self.first..=self.last).contains(&index)
+    }
+}
+
 impl Clip {
     /// Opens the video at `path`. `log` says how its pixels encode the
     /// scene; with `Log::Auto` the file's own tags decide.
@@ -175,6 +194,43 @@ impl Clip {
     /// The clip's length in seconds.
     pub fn duration(&self) -> f64 {
         self.frames as f64 / self.frame_rate
+    }
+
+    /// Every frame of the clip.
+    pub fn whole(&self) -> Span {
+        Span {
+            first: 0,
+            last: self.frames - 1,
+        }
+    }
+
+    /// The frames shown from `from` seconds after the start until `to`,
+    /// or from the start or until the end without them.
+    pub fn span(&self, from: Option<f64>, to: Option<f64>) -> Result<Span> {
+        let first = match from {
+            Some(from) if from >= self.duration() => bail!(
+                "{} is only {:.2} s long, so it can't start at {from} s",
+                self.path.display(),
+                self.duration()
+            ),
+            Some(from) => self.index_at_seconds(from),
+            None => 0,
+        };
+        let last = match to {
+            // The frame shown at `to` is the first one not rendered.
+            Some(to) => ((to * self.frame_rate).round() as u64)
+                .min(self.frames)
+                .saturating_sub(1),
+            None => self.frames - 1,
+        };
+        if last < first {
+            bail!(
+                "nothing to render from {} s to {} s",
+                from.unwrap_or(0.0),
+                to.unwrap_or(0.0)
+            );
+        }
+        Ok(Span { first, last })
     }
 
     /// The number of the frame shown at `seconds` from the start.
@@ -244,6 +300,48 @@ impl Clip {
     /// Every frame of the clip, in order.
     pub fn frames(&self) -> Result<Frames<'_>> {
         self.frames_in(None)
+    }
+
+    /// The frames of `span`, in order.
+    pub fn frames_of(&self, span: Span) -> Result<impl Iterator<Item = Result<Frame>> + '_> {
+        let frames = match self.time_range(span) {
+            Some(range) => self.frames_in(Some(range))?,
+            None => self.frames()?,
+        };
+        Ok(frames.filter(move |frame| match frame {
+            Ok(frame) => span.contains(frame.index),
+            Err(_) => true,
+        }))
+    }
+
+    /// The time `span` takes, in the file's time, with two seconds before
+    /// it, or None for the whole clip.
+    ///
+    /// AVFoundation starts decoding at the last keyframe before a range,
+    /// but in HEVC and H.264 a frame shown just before a keyframe may be
+    /// decoded after it, and it would be left out of a range that starts
+    /// at the keyframe. Frames read from the two seconds before belong to
+    /// no span and are dropped.
+    fn time_range(&self, span: Span) -> Option<CMTimeRange> {
+        if span == self.whole() {
+            return None;
+        }
+        // SAFETY: CMTime arithmetic on valid times.
+        unsafe {
+            let clip_start = self.start.seconds();
+            let start = (clip_start + span.first as f64 / self.frame_rate - 2.0).max(clip_start);
+            let end = clip_start + (span.last + 1) as f64 / self.frame_rate;
+            Some(CMTimeRange {
+                start: CMTime::with_seconds(start, 600_000),
+                duration: CMTime::with_seconds(end - start, 600_000),
+            })
+        }
+    }
+
+    /// When the frame `index` is shown, in the file's time.
+    fn time_of(&self, index: u64) -> CMTime {
+        // SAFETY: CMTime arithmetic on a valid time.
+        unsafe { CMTime::with_seconds(self.start.seconds() + index as f64 / self.frame_rate, 600_000) }
     }
 
     fn frames_in(&self, range: Option<CMTimeRange>) -> Result<Frames<'_>> {
@@ -634,8 +732,8 @@ pub enum Rendered {
     Stopped,
 }
 
-/// Develops every frame of `clip` with `settings` and saves the clip at
-/// `path` as ProRes 422 HQ, with its sound. Each frame gets its own
+/// Develops the frames of `clip` in `span` with `settings` and saves them
+/// at `path` as ProRes 422 HQ, with their sound. Each frame gets its own
 /// crystals: the seed counts up from `settings.seed` with the frame
 /// number. `settings` should already print at one exposure (see
 /// `lock_print`). After each frame, `progress` hears how far the render
@@ -644,6 +742,7 @@ pub fn render(
     gpu: &Gpu,
     models: &mut Models,
     clip: &Clip,
+    span: Span,
     settings: &Settings,
     path: &Path,
     mut progress: impl FnMut(&Progress) -> ControlFlow<()>,
@@ -654,20 +753,21 @@ pub fn render(
     settings.paper_colour = ColourSpace::Srgb;
     settings.negative = false;
 
-    let mut writer = Writer::create(path, clip.width, clip.height, Some(clip))?;
+    let source = Source { clip, span };
+    let mut writer = Writer::create(path, clip.width, clip.height, Some(source))?;
     let mut done = 0;
-    for frame in clip.frames()? {
+    for frame in clip.frames_of(span)? {
         let frame = frame?;
-        let mut frame_settings = settings.clone();
-        // Consecutive seeds give unrelated crystals, because every stream
-        // starts by hashing the seed.
-        frame_settings.seed = settings.seed.wrapping_add(frame.index as u32);
+        let frame_settings = gate::frame_settings(&settings, frame.index);
         let developed = develop::develop(gpu, models, &frame.scene, &frame_settings)?;
-        writer.append(&developed.image, developed.width, developed.height, frame.time)?;
+        let (width, height) = (developed.width, developed.height);
+        let offset = gate::weave(&settings, frame.index, width, height);
+        let print = gate::shifted(&developed.image, width, height, offset);
+        writer.append(&print, width, height, frame.time)?;
         done += 1;
         let report = Progress {
             done,
-            frames: clip.frames.max(done),
+            frames: span.frames().max(done),
             elapsed: started.elapsed(),
         };
         if progress(&report).is_break() {
@@ -681,6 +781,12 @@ pub fn render(
 
 /// A ProRes file being written: the developed frames, and the source
 /// clip's sound copied across as it is.
+/// The clip a film is developed from, and the frames of it in the film.
+struct Source<'a> {
+    clip: &'a Clip,
+    span: Span,
+}
+
 struct Writer {
     writer: Retained<AVAssetWriter>,
     video: Retained<AVAssetWriterInput>,
@@ -691,6 +797,9 @@ struct Writer {
     /// film should be.
     partial: PathBuf,
     path: PathBuf,
+    /// When the film ends, in the source's time, if it ends before the
+    /// source does.
+    end: Option<CMTime>,
     /// Turns the print's sRGB-encoded values, as 16-bit numbers, into
     /// Rec.709 ones.
     to_rec709: Vec<u16>,
@@ -709,9 +818,9 @@ struct Sound {
 
 impl Writer {
     /// Starts writing a film of `width` by `height` frames at `path`. Its
-    /// times and sound come from `source`, the clip it is developed from;
-    /// without one, it starts at 0 and is silent.
-    fn create(path: &Path, width: usize, height: usize, source: Option<&Clip>) -> Result<Writer> {
+    /// times and sound come from `source`; without one, it starts at 0 and
+    /// is silent.
+    fn create(path: &Path, width: usize, height: usize, source: Option<Source>) -> Result<Writer> {
         let name = path
             .file_name()
             .with_context(|| format!("{} has no file name", path.display()))?;
@@ -765,16 +874,27 @@ impl Writer {
             }
             writer.addInput(&video);
         }
-        let sound = match source {
-            Some(clip) => Sound::open(clip, &writer)?,
+        let sound = match &source {
+            Some(source) => Sound::open(source, &writer)?,
             None => None,
         };
-        // SAFETY: every input is added; a constant, always set.
+        // The film starts with the span's first frame, and anything read
+        // from before it, such as the sound, is cut.
+        let start = match &source {
+            Some(source) => source.clip.time_of(source.span.first),
+            // SAFETY: a constant, always set.
+            None => unsafe { kCMTimeZero },
+        };
+        let end = source.as_ref().and_then(|source| {
+            let ends_early = source.span.last < source.clip.whole().last;
+            ends_early.then(|| source.clip.time_of(source.span.last + 1))
+        });
+        // SAFETY: every input is added.
         unsafe {
             if !writer.startWriting() {
                 bail!("could not write {}: {}", path.display(), writer_error(&writer));
             }
-            writer.startSessionAtSourceTime(source.map_or(kCMTimeZero, |clip| clip.start));
+            writer.startSessionAtSourceTime(start);
         }
 
         let to_rec709 = (0..=u16::MAX)
@@ -793,6 +913,7 @@ impl Writer {
             sound,
             partial,
             path: path.to_owned(),
+            end,
             to_rec709,
         })
     }
@@ -875,6 +996,10 @@ impl Writer {
                 }
             }
         }
+        if let Some(end) = self.end {
+            // SAFETY: every sample is written.
+            unsafe { self.writer.endSessionAtSourceTime(end) };
+        }
         let (sender, finished) = std::sync::mpsc::channel();
         let done = RcBlock::new(move || {
             let _ = sender.send(());
@@ -920,9 +1045,11 @@ impl Drop for Writer {
 }
 
 impl Sound {
-    /// Starts reading `clip`'s first sound track, if it has one, and adds
-    /// an input for it to `writer`.
-    fn open(clip: &Clip, writer: &AVAssetWriter) -> Result<Option<Sound>> {
+    /// Starts reading the sound of `source` during its span, from the
+    /// clip's first sound track if it has one, and adds an input for it to
+    /// `writer`.
+    fn open(source: &Source, writer: &AVAssetWriter) -> Result<Option<Sound>> {
+        let clip = source.clip;
         let Some(track) = first_track(&clip.asset, media_type(unsafe { AVMediaTypeAudio })?) else {
             return Ok(None);
         };
@@ -946,6 +1073,9 @@ impl Sound {
         // SAFETY: configuration before reading and writing start.
         unsafe {
             input.setExpectsMediaDataInRealTime(false);
+            if let Some(range) = clip.time_range(source.span) {
+                reader.setTimeRange(range);
+            }
             reader.addOutput(&output);
             if !writer.canAddInput(&input) {
                 eprintln!(
@@ -1377,7 +1507,7 @@ pub(crate) mod tests {
         let mut models = Models::new(crate::optics::Target::Cpu);
         let settings = test_settings();
         let film = folder.join("film.mov");
-        let rendered = render(&gpu, &mut models, &clip, &settings, &film, |_| {
+        let rendered = render(&gpu, &mut models, &clip, clip.whole(), &settings, &film, |_| {
             ControlFlow::Break(())
         })
         .unwrap();
@@ -1402,10 +1532,18 @@ pub(crate) mod tests {
 
         let film = folder.join("film.mov");
         let mut reports = Vec::new();
-        let rendered = render(&gpu, &mut models, &clip, &printing, &film, |progress| {
-            reports.push(progress.done);
-            ControlFlow::Continue(())
-        })
+        let rendered = render(
+            &gpu,
+            &mut models,
+            &clip,
+            clip.whole(),
+            &printing,
+            &film,
+            |progress| {
+                reports.push(progress.done);
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         assert_eq!(rendered, Rendered::Finished);
         assert_eq!(reports, [1, 2, 3]);
@@ -1426,7 +1564,54 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
-    fn test_settings() -> Settings {
+    #[test]
+    fn a_span_holds_the_frames_shown_between_its_times() {
+        let (folder, path) = test_clip("video-span-test", 5);
+        let clip = Clip::open(&path, Log::Auto).unwrap();
+        let frame = 1.0 / 24.0;
+        assert_eq!(clip.span(None, None).unwrap(), clip.whole());
+        assert_eq!(
+            clip.span(Some(frame), Some(3.0 * frame)).unwrap(),
+            Span { first: 1, last: 2 }
+        );
+        // A span that runs past the end stops at the last frame.
+        assert_eq!(
+            clip.span(Some(3.0 * frame), Some(10.0)).unwrap(),
+            Span { first: 3, last: 4 }
+        );
+        assert!(clip.span(Some(10.0), None).is_err());
+        assert!(clip.span(Some(3.0 * frame), Some(2.0 * frame)).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_render_of_a_span_holds_those_frames_as_the_whole_render_does() {
+        let (folder, path) = test_clip("video-span-render-test", 5);
+        let clip = Clip::open(&path, Log::Auto).unwrap();
+        let gpu = Gpu::open().unwrap();
+        let mut models = Models::new(crate::optics::Target::Cpu);
+        let printing = lock_print(&gpu, &mut models, &clip, &test_settings(), 0.0).unwrap();
+        let mut greens = |span: Span, name: &str| -> Vec<f32> {
+            let film = folder.join(name);
+            render(&gpu, &mut models, &clip, span, &printing, &film, |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            let developed = Clip::open(&film, Log::Auto).unwrap();
+            developed
+                .frames()
+                .unwrap()
+                .map(|frame| frame.unwrap().scene.pixels[(24 * 64 + 32) * 4 + 1])
+                .collect()
+        };
+        let whole = greens(clip.whole(), "whole.mov");
+        let part = greens(Span { first: 1, last: 3 }, "part.mov");
+        assert_eq!(whole.len(), 5);
+        assert_eq!(part, whole[1..4]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    pub(crate) fn test_settings() -> Settings {
         Settings {
             stock: crate::stock::by_name("portra400").unwrap(),
             exposure_stops: 0.0,
@@ -1440,6 +1625,8 @@ pub(crate) mod tests {
             printing: develop::Printing::Scanner,
             paper_colour: ColourSpace::Srgb,
             negative: false,
+            weave: 0.0,
+            flicker: 0.0,
         }
     }
 

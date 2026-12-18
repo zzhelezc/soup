@@ -67,6 +67,13 @@ const FORMATS: [(&str, Format); 3] = [
 /// The choices in the Show menu, in order.
 const PICTURES: [Picture; 2] = [Picture::Print, Picture::Negative];
 
+/// The ways a negative can be printed, as the Printed menu lists them.
+const PRINTINGS: [(&str, Printing); 3] = [
+    ("On colour paper", Printing::Paper),
+    ("On print film", Printing::Film),
+    ("By a lab scanner", Printing::Scanner),
+];
+
 pub(super) struct Controls {
     stock: Retained<NSPopUpButton>,
     frame: Retained<NSPopUpButton>,
@@ -78,6 +85,9 @@ pub(super) struct Controls {
     print_contrast: Slider,
     auto_print: Retained<NSButton>,
     colour: Retained<NSPopUpButton>,
+    /// How much a clip's frames weave and flicker; photos have neither.
+    weave: Option<Slider>,
+    flicker: Option<Slider>,
     picture: Retained<NSPopUpButton>,
     on_paper: Retained<NSButton>,
     border: Retained<NSButton>,
@@ -184,12 +194,8 @@ impl Controls {
         );
 
         layout.section("Print");
-        let printing_index = usize::from(settings.printing == Printing::Scanner);
-        let printing = layout.popup(
-            "Printed",
-            &["On colour paper".into(), "By a lab scanner".into()],
-            printing_index,
-        );
+        let printings: Vec<String> = PRINTINGS.iter().map(|(name, _)| (*name).into()).collect();
+        let printing = layout.popup("Printed", &printings, printing_index(settings.printing));
         let print_exposure = layout.slider(
             "Print exposure",
             Range::new(-3.0, 3.0, 0.1),
@@ -215,6 +221,28 @@ impl Controls {
             &["Display P3".into(), "sRGB".into()],
             colour_index,
         );
+
+        let (weave, flicker) = match medium {
+            Medium::Photo => (None, None),
+            Medium::Video => {
+                layout.section("Motion");
+                let weave = layout.slider(
+                    "Gate weave",
+                    Range::new(0.0, 4.0, 0.1),
+                    Unit::Times,
+                    settings.weave,
+                    defaults.weave,
+                );
+                let flicker = layout.slider(
+                    "Flicker",
+                    Range::new(0.0, 4.0, 0.1),
+                    Unit::Times,
+                    settings.flicker,
+                    defaults.flicker,
+                );
+                (Some(weave), Some(flicker))
+            }
+        };
 
         layout.section("Preview");
         let picture = layout.popup(
@@ -266,6 +294,8 @@ impl Controls {
             print_contrast,
             auto_print,
             colour,
+            weave,
+            flicker,
             picture,
             on_paper,
             border,
@@ -287,14 +317,17 @@ impl Controls {
         Ok(controls)
     }
 
-    fn sliders(&self) -> [&Slider; 5] {
-        [
+    fn sliders(&self) -> Vec<&Slider> {
+        let mut sliders = vec![
             &self.exposure,
             &self.push,
             &self.print_exposure,
             &self.print_contrast,
             &self.clip_boost,
-        ]
+        ];
+        sliders.extend(self.weave.as_ref());
+        sliders.extend(self.flicker.as_ref());
+        sliders
     }
 
     /// The slider whose name and value field carry `tag`.
@@ -314,11 +347,7 @@ impl Controls {
         } else {
             White::Film
         };
-        settings.printing = if selected(&self.printing) == 1 {
-            Printing::Scanner
-        } else {
-            Printing::Paper
-        };
+        settings.printing = PRINTINGS[selected(&self.printing)].1;
         settings.print_stops = self.print_exposure.read();
         settings.print_contrast = self.print_contrast.read();
         settings.auto_print = is_on(&self.auto_print);
@@ -328,6 +357,12 @@ impl Controls {
             ColourSpace::DisplayP3
         };
         settings.clip_boost = self.clip_boost.read();
+        if let Some(weave) = &self.weave {
+            settings.weave = weave.read();
+        }
+        if let Some(flicker) = &self.flicker {
+            settings.flicker = flicker.read();
+        }
         *showing = Showing {
             picture: PICTURES[selected(&self.picture)],
             on_paper: is_on(&self.on_paper),
@@ -353,13 +388,19 @@ impl Controls {
         self.white
             .selectItemAtIndex(isize::from(choices.white == White::AsShot));
         self.printing
-            .selectItemAtIndex(isize::from(settings.printing == Printing::Scanner));
+            .selectItemAtIndex(printing_index(settings.printing) as isize);
         self.print_exposure.set(settings.print_stops as f64);
         self.print_contrast.set(settings.print_contrast as f64);
         set_on(&self.auto_print, settings.auto_print);
         self.colour
             .selectItemAtIndex(isize::from(settings.paper_colour == ColourSpace::Srgb));
         self.clip_boost.set(settings.clip_boost as f64);
+        if let Some(weave) = &self.weave {
+            weave.set(settings.weave as f64);
+        }
+        if let Some(flicker) = &self.flicker {
+            flicker.set(settings.flicker as f64);
+        }
     }
 
     /// Whether compare mode is on.
@@ -384,11 +425,12 @@ impl Controls {
         let settings = &choices.settings;
         let colour_negative = settings.stock.kind == Kind::ColourNegative;
         let paper = colour_negative && settings.printing == Printing::Paper;
+        let printed = colour_negative && settings.printing != Printing::Scanner;
         let print = showing.picture == Picture::Print;
         // A clip is always saved as Rec.709 ProRes, without its negative.
         let photo = self.medium == Medium::Photo;
         self.printing.setEnabled(colour_negative);
-        self.colour.setEnabled(paper && photo);
+        self.colour.setEnabled(printed && photo);
         self.format.setEnabled(photo);
         self.negative.setEnabled(photo);
         self.on_paper.setEnabled(paper && print);
@@ -498,6 +540,14 @@ fn bar(
 fn frame_index(long_mm: f32) -> usize {
     let at = |wanted: f32| FRAMES.iter().position(|(_, mm)| (*mm - wanted).abs() < 0.005);
     at(long_mm).or_else(|| at(36.0)).unwrap_or(0)
+}
+
+/// The index in `PRINTINGS` of `printing`.
+fn printing_index(printing: Printing) -> usize {
+    PRINTINGS
+        .iter()
+        .position(|(_, listed)| *listed == printing)
+        .expect("PRINTINGS lists every way of printing")
 }
 
 /// A push button that sends `action` to `target`, with `tip` as its

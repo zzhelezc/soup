@@ -1,17 +1,18 @@
 //! The optical print: the negative printed with tungsten light onto colour
-//! paper, and the print looked at under D50, the light prints are judged
-//! by.
+//! paper, looked at under D50, the light prints are judged by; or onto
+//! cinema print film, projected with a xenon lamp.
 //!
 //! Everything here is spectral, sampled every 10 nm from 380 to 730 nm. The
 //! negative's three dyes and its orange mask give its density at each
 //! wavelength. The printer's light passes through it, and each of the
-//! paper's three layers integrates what arrives against its own spectral
-//! sensitivity. The paper's characteristic curve turns those exposures into
-//! amounts of the paper's dyes, and their spectral densities give the
-//! print's reflectance, which the CIE observer turns into colour.
+//! print's three layers integrates what arrives against its own spectral
+//! sensitivity. The print's characteristic curve turns those exposures into
+//! amounts of its dyes, and their spectral densities give the light the
+//! print reflects (paper) or lets through (film), which the CIE observer
+//! turns into colour.
 //!
 //! The CPU builds the tables and balances the printer for each stock; the
-//! `paper_print` kernel does the same arithmetic for every pixel.
+//! `optical_print` kernel does the same arithmetic for every pixel.
 //!
 //! Sources:
 //! - Negative dyes: the separate spectral dye density curves of Kodak's
@@ -24,6 +25,9 @@
 //!   spectral sensitivity and characteristic curve are from Endura
 //!   Metallic's sheet (E-4028), the only Endura sheet we found that still
 //!   publishes them.
+//! - Print film: modelled on Kodak Vision Color Print Film 2383's sheet
+//!   (H-1-2383): its spectral sensitivity, dye curves and characteristic
+//!   curves. Middle grey prints at Kodak's laboratory aim density.
 //!
 //! The curves were read off the sheets' plots by eye, so expect errors of a
 //! few hundredths in density and a few nanometres in wavelength.
@@ -64,6 +68,27 @@ const PAPER_BLACK: f32 = 0.004;
 /// a steepest gradient of 2.8, which is what Endura's curve has.
 const PAPER_SLOPE: f32 = 4.6;
 
+/// Transmittance of the print film's black, relative to its clear base:
+/// 2383 reaches a density of about 4.1 over a D-min of about 0.05.
+const FILM_BLACK: f32 = 1e-4;
+
+/// Slope of the print film's characteristic curve, in the units of
+/// `PAPER_SLOPE`. Logistics fitted to 2383's three curves have slopes of
+/// 4.2 to 4.6, within a tenth of a density of the curves throughout.
+const FILM_SLOPE: f32 = 4.4;
+
+/// What middle grey on the negative prints as on film, relative to the
+/// clear base. Kodak's laboratory aim density puts it at a visual density
+/// of about 1.0, including a D-min of about 0.06, so it passes 10^-0.94 of
+/// the light the base does. On a cinema screen, middle grey is a tenth of
+/// the brightness of white, a little under half a paper print's 0.18.
+const FILM_GREY: f32 = 0.115;
+
+/// Colour temperature of the projector's xenon arc, taken to be a black
+/// body. Xenon's spectrum is close to daylight's; the eye adapts to it, so
+/// only how it shares out the light between the dyes matters.
+const PROJECTOR_KELVIN: f32 = 5500.0;
+
 /// Wavelength below which a magenta dye's absorption is unwanted (it
 /// should only absorb green), and below which a cyan dye's is unwanted (it
 /// should only absorb red), in nanometres. The masking couplers cancel the
@@ -77,7 +102,71 @@ const CYAN_MASK_EDGE_NM: f32 = 590.0;
 const BASE_BLUE_GREEN_NM: f32 = 490.0;
 const BASE_GREEN_RED_NM: f32 = 590.0;
 
-/// The tables the `paper_print` kernel integrates over. The layout
+/// What a negative is printed onto, and how the print is seen.
+pub struct Material {
+    /// Log of the spectral sensitivity of the red-sensitive (cyan-forming),
+    /// green-sensitive (magenta-forming) and blue-sensitive
+    /// (yellow-forming) layers. Wavelengths where the sheet draws no curve
+    /// get `UNMEASURED`. Only each layer's shape matters, because the
+    /// printer balances the layers.
+    log_sensitivity: [[f32; SAMPLES]; 3],
+    /// Spectral density of the cyan, magenta and yellow dyes, each scaled
+    /// to a peak of 1.
+    dyes: [[f32; SAMPLES]; 3],
+    /// Where each dye absorbs most, as indexes into the 10 nm samples.
+    dye_peaks: [usize; 3],
+    /// The light the print's black reflects or lets through, relative to
+    /// its white.
+    black: f32,
+    /// Slope of the characteristic curve, a logistic in log exposure, in
+    /// natural-log units per decade.
+    slope: f32,
+    /// What middle grey on the negative prints as, relative to white.
+    grey: f32,
+    /// The light the print is seen by.
+    light: Light,
+}
+
+/// Kodak Endura colour paper, looked at under D50.
+pub const PAPER: Material = Material {
+    log_sensitivity: PAPER_LOG_SENSITIVITY,
+    dyes: PAPER_DYES,
+    dye_peaks: PAPER_DYE_PEAKS,
+    black: PAPER_BLACK,
+    slope: PAPER_SLOPE,
+    grey: GREY,
+    light: Light::D50,
+};
+
+/// Print film modelled on Kodak 2383, projected with a xenon lamp.
+pub const FILM: Material = Material {
+    log_sensitivity: FILM_LOG_SENSITIVITY,
+    dyes: FILM_DYES,
+    dye_peaks: FILM_DYE_PEAKS,
+    black: FILM_BLACK,
+    slope: FILM_SLOPE,
+    grey: FILM_GREY,
+    light: Light::BlackBody(PROJECTOR_KELVIN),
+};
+
+/// A light a print is seen by.
+#[derive(Clone, Copy)]
+enum Light {
+    D50,
+    BlackBody(f32),
+}
+
+impl Light {
+    /// Relative spectral power at sample `index`.
+    fn power(self, index: usize) -> f32 {
+        match self {
+            Light::D50 => D50[index],
+            Light::BlackBody(kelvin) => spectral::planck(wavelength(index), kelvin),
+        }
+    }
+}
+
+/// The tables the `optical_print` kernel integrates over. The layout
 /// matches the struct of the same name in shaders.metal.
 #[repr(C)]
 pub struct PrintParams {
@@ -89,41 +178,44 @@ pub struct PrintParams {
     /// Density of the negative where no dye has formed: base, mask and fog
     /// together.
     pub base_density: [f32; SAMPLES],
-    /// How much each paper layer (red-sensitive, green-sensitive,
+    /// How much each print layer (red-sensitive, green-sensitive,
     /// blue-sensitive) is exposed by each wavelength of the printer's
     /// light. Each row sums to 1, so a clear negative exposes every layer
     /// to a log exposure of 0.
     pub exposure_weight: [[f32; SAMPLES]; 3],
-    /// Log exposure at which each paper layer reaches half its density
+    /// Log exposure at which each print layer reaches half its density
     /// range. The printer's filtration and exposure time set these.
-    pub paper_midpoint: [f32; 3],
-    /// Slope of the paper curve, in natural-log units per decade.
-    pub paper_slope: f32,
-    /// Density of each paper layer's dye at full exposure.
-    pub paper_range: [f32; 3],
-    /// Density of one unit of each paper dye (cyan, magenta, yellow).
-    pub paper_dye: [[f32; SAMPLES]; 3],
-    /// Linear Display P3 of each wavelength reflected from the print under
-    /// D50, adapted to D65. Each row sums to 1, so paper white is P3 white.
-    /// Display P3 holds the paper's deepest cyans and greens, which sRGB
-    /// would clip.
+    pub print_midpoint: [f32; 3],
+    /// Slope of the print's curve, in natural-log units per decade.
+    pub print_slope: f32,
+    /// Density of each print layer's dye at full exposure.
+    pub print_range: [f32; 3],
+    /// Density of one unit of each print dye (cyan, magenta, yellow).
+    pub print_dye: [[f32; SAMPLES]; 3],
+    /// Linear Display P3 of each wavelength reflected from or let through
+    /// the print under its light, adapted to D65. Each row sums to 1, so
+    /// the print's white is P3 white. Display P3 holds the print's deepest
+    /// cyans and greens, which sRGB would clip.
     pub view_weight: [[f32; SAMPLES]; 3],
 }
 
-/// The spectral tables for one stock printed on Endura.
+/// The spectral tables for one stock printed on one material.
 struct Spectra {
     dye_density: [[f32; SAMPLES]; 3],
     base_density: [f32; SAMPLES],
     exposure_weight: [[f32; SAMPLES]; 3],
-    paper_dye: [[f32; SAMPLES]; 3],
+    print_dye: [[f32; SAMPLES]; 3],
     view_weight: [[f32; SAMPLES]; 3],
+    material: &'static Material,
 }
 
-/// Balances the printer for `stock` and returns the kernel's tables. The
-/// stock's middle grey prints as a neutral grey of reflectance 0.18, once
-/// `print_stops` (positive is brighter) is added to it. `contrast`
-/// multiplies the paper's slope.
+/// Balances the printer for `stock` on `material` and returns the
+/// kernel's tables. The stock's middle grey prints as the material's
+/// neutral grey, once `print_stops` (positive is brighter) is added to it.
+/// `contrast` multiplies the print's slope.
+#[allow(clippy::too_many_arguments)]
 pub fn print_params(
+    material: &'static Material,
     stock: &Stock,
     curves: &Curves,
     print_stops: f32,
@@ -135,32 +227,33 @@ pub fn print_params(
     assert_eq!(
         stock.layer_count(),
         3,
-        "only colour negatives print on colour paper"
+        "only colour negatives print on colour paper or film"
     );
-    let mut spectra = Spectra::new(stock);
+    let mut spectra = Spectra::new(material, stock);
     spectra.match_printing_gammas(curves);
     spectra.cancel_print_crosstalk(curves);
     // The correction moves the grey scale's contrast a little in each
     // layer, so match it again.
     spectra.match_printing_gammas(curves);
 
-    let paper_slope = PAPER_SLOPE * contrast;
+    let print_slope = material.slope * contrast;
 
-    let grey_exposure = spectra.paper_log_exposure(layer_densities(curves, GREY));
+    let grey_exposure = spectra.print_log_exposure(layer_densities(curves, GREY));
     // A stop more at the printer should look like a stop more at the
-    // camera, so convert stops into the paper's log exposure through the
+    // camera, so convert stops into the print's log exposure through the
     // negative's printing gamma.
     let printing_gamma = spectra.printing_gammas(curves)[1];
     let print_offset = print_stops * 2f32.log10() * printing_gamma;
 
     // Each layer's dye reaches a different density at full exposure, set
-    // so that the paper's black is neutral, as Endura's curves do.
-    let paper_range = spectra.neutral_density(PAPER_BLACK);
-    let neutral = spectra.neutral_density(GREY);
-    let paper_midpoint = [0, 1, 2].map(|layer| {
-        let fraction = neutral[layer] / paper_range[layer];
+    // so that the print's black is neutral, as Endura's and 2383's curves
+    // do.
+    let print_range = spectra.neutral_density(material.black);
+    let neutral = spectra.neutral_density(material.grey);
+    let print_midpoint = [0, 1, 2].map(|layer| {
+        let fraction = neutral[layer] / print_range[layer];
         let logit = (fraction / (1.0 - fraction)).ln();
-        grey_exposure[layer] - logit / paper_slope + print_offset
+        grey_exposure[layer] - logit / print_slope + print_offset
     });
 
     PrintParams {
@@ -169,18 +262,18 @@ pub fn print_params(
         dye_density: spectra.dye_density,
         base_density: spectra.base_density,
         exposure_weight: spectra.exposure_weight,
-        paper_midpoint,
-        paper_slope,
-        paper_range,
-        paper_dye: spectra.paper_dye,
+        print_midpoint,
+        print_slope,
+        print_range,
+        print_dye: spectra.print_dye,
         // The balance above works in Display P3, and a neutral is neutral in
         // either space, so only the output changes.
-        view_weight: view_weights(colour),
+        view_weight: view_weights(material.light, colour),
     }
 }
 
 impl Spectra {
-    fn new(stock: &Stock) -> Spectra {
+    fn new(material: &'static Material, stock: &Stock) -> Spectra {
         // The masking couplers that haven't formed dye are coloured, and
         // each one that forms dye loses its colour. A coupler is coloured
         // like its dye's unwanted absorption, so where a dye forms, the
@@ -216,7 +309,7 @@ impl Spectra {
             blue * blue_side + green * (1.0 - blue_side - red_side) + red * red_side
         });
 
-        let exposure_weight = PAPER_LOG_SENSITIVITY.map(|log_sensitivity| {
+        let exposure_weight = material.log_sensitivity.map(|log_sensitivity| {
             let mut weights: [f32; SAMPLES] = std::array::from_fn(|i| {
                 let nm = wavelength(i);
                 let heat_glass = 1.0 / (1.0 + ((nm - HEAT_GLASS_HALF_NM) / HEAT_GLASS_SOFTNESS_NM).exp());
@@ -230,18 +323,19 @@ impl Spectra {
             dye_density,
             base_density,
             exposure_weight,
-            paper_dye: PAPER_DYES,
-            view_weight: view_weights(ColourSpace::DisplayP3),
+            print_dye: material.dyes,
+            view_weight: view_weights(material.light, ColourSpace::DisplayP3),
+            material,
         }
     }
 
     /// Scales the cyan and yellow dyes so that, around middle grey, the
-    /// paper's red- and blue-sensitive layers see the negative at the same
+    /// print's red- and blue-sensitive layers see the negative at the same
     /// contrast as its green-sensitive layer. Without this, highlights
     /// print yellow and shadows blue.
     ///
     /// Manufacturers build their negatives this way: what has to match is
-    /// the contrast the paper sees (the printing density), and Status M
+    /// the contrast the print sees (the printing density), and Status M
     /// sees the dyes differently, which is why datasheets give the three
     /// layers different Status M gammas. A single set of dye curves for
     /// every stock can't carry that difference, so we put it back here.
@@ -263,9 +357,9 @@ impl Spectra {
     /// grey, each colour of the print responds to one dye of the negative
     /// only.
     ///
-    /// Printed straight, a negative's colours come out with a third less
-    /// chroma than the scene's, because the paper's dyes absorb outside
-    /// their own bands and its green layer also sees some blue. Real
+    /// Printed straight on paper, a negative's colours come out with a
+    /// third less chroma than the scene's, because the paper's dyes absorb
+    /// outside their own bands and its green layer also sees some blue. Real
     /// negatives make up for this in development: the inter-image effects
     /// of their DIR couplers hold back each layer's dye where the other
     /// layers develop, more than their own dyes need, so that the print
@@ -276,46 +370,46 @@ impl Spectra {
     /// spectra: each dye's spectrum becomes a blend of all three, with
     /// negative parts where it holds another layer back.
     fn cancel_print_crosstalk(&mut self, curves: &Curves) {
-        // How much each paper layer's log exposure falls (row) per unit
+        // How much each print layer's log exposure falls (row) per unit
         // of each negative dye (column), around middle grey.
         const NUDGE: f32 = 0.05;
         let grey = layer_densities(curves, GREY);
-        let grey_exposure = self.paper_log_exposure(grey);
+        let grey_exposure = self.print_log_exposure(grey);
         let mut printing = [[0.0f64; 3]; 3];
         for dye in 0..3 {
             let mut nudged = grey;
             nudged[dye] += NUDGE;
-            let exposure = self.paper_log_exposure(nudged);
+            let exposure = self.print_log_exposure(nudged);
             for layer in 0..3 {
                 printing[layer][dye] = ((grey_exposure[layer] - exposure[layer]) / NUDGE) as f64;
             }
         }
 
-        // How much paper density each layer gains per unit of log
+        // How much print density each layer gains per unit of log
         // exposure at middle grey.
-        let paper_range = self.neutral_density(PAPER_BLACK);
-        let paper_grey = self.neutral_density(GREY);
-        let paper_gamma: [f64; 3] = std::array::from_fn(|layer| {
-            let fraction = (paper_grey[layer] / paper_range[layer]) as f64;
-            paper_range[layer] as f64 * PAPER_SLOPE as f64 * fraction * (1.0 - fraction)
+        let print_range = self.neutral_density(self.material.black);
+        let print_grey = self.neutral_density(self.material.grey);
+        let print_gamma: [f64; 3] = std::array::from_fn(|layer| {
+            let fraction = (print_grey[layer] / print_range[layer]) as f64;
+            print_range[layer] as f64 * self.material.slope as f64 * fraction * (1.0 - fraction)
         });
 
-        // Density of each paper dye (column) at the peak of each dye
+        // Density of each print dye (column) at the peak of each dye
         // (row), where the eye judges how much of that dye a colour has.
-        let paper_crosstalk: [[f64; 3]; 3] = std::array::from_fn(|row| {
-            let peak = PAPER_DYE_PEAKS[row];
-            std::array::from_fn(|column| self.paper_dye[column][peak] as f64)
+        let print_crosstalk: [[f64; 3]; 3] = std::array::from_fn(|row| {
+            let peak = self.material.dye_peaks[row];
+            std::array::from_fn(|column| self.print_dye[column][peak] as f64)
         });
 
         // Print density per unit of negative dye is
-        // `paper_crosstalk · diag(paper_gamma) · printing`. We want only
+        // `print_crosstalk · diag(print_gamma) · printing`. We want only
         // its diagonal, so the mix is the inverse of the whole times the
         // diagonal.
         let mut whole = [[0.0f64; 3]; 3];
         for row in 0..3 {
             for column in 0..3 {
                 whole[row][column] = (0..3)
-                    .map(|k| paper_crosstalk[row][k] * paper_gamma[k] * printing[k][column])
+                    .map(|k| print_crosstalk[row][k] * print_gamma[k] * printing[k][column])
                     .sum();
             }
         }
@@ -345,17 +439,17 @@ impl Spectra {
         }
     }
 
-    /// How fast each paper layer's log exposure falls per decade of
+    /// How fast each print layer's log exposure falls per decade of
     /// exposure at the camera, around middle grey.
     fn printing_gammas(&self, curves: &Curves) -> [f32; 3] {
-        let below = self.paper_log_exposure(layer_densities(curves, GREY / 2.0));
-        let above = self.paper_log_exposure(layer_densities(curves, GREY * 2.0));
+        let below = self.print_log_exposure(layer_densities(curves, GREY / 2.0));
+        let above = self.print_log_exposure(layer_densities(curves, GREY * 2.0));
         [0, 1, 2].map(|layer| (below[layer] - above[layer]) / (2.0 * 2f32.log10()))
     }
 
-    /// Log exposure of each paper layer under a negative with these
+    /// Log exposure of each print layer under a negative with these
     /// amounts of cyan, magenta and yellow dye.
-    fn paper_log_exposure(&self, dye: [f32; 3]) -> [f32; 3] {
+    fn print_log_exposure(&self, dye: [f32; 3]) -> [f32; 3] {
         let mut exposure = [0.0f32; 3];
         for i in 0..SAMPLES {
             let density: f32 =
@@ -369,28 +463,29 @@ impl Spectra {
     }
 
     /// Linear Display P3 of a print with these amounts of cyan, magenta and
-    /// yellow paper dye.
-    fn print_rgb(&self, paper_density: [f32; 3]) -> [f32; 3] {
+    /// yellow print dye.
+    fn print_rgb(&self, print_density: [f32; 3]) -> [f32; 3] {
         let mut rgb = [0.0f32; 3];
         for i in 0..SAMPLES {
-            let density: f32 = (0..3).map(|d| paper_density[d] * self.paper_dye[d][i]).sum();
-            let reflected = 10f32.powf(-density);
+            let density: f32 = (0..3).map(|d| print_density[d] * self.print_dye[d][i]).sum();
+            let passed = 10f32.powf(-density);
             for (channel, total) in rgb.iter_mut().enumerate() {
-                *total += self.view_weight[channel][i] * reflected;
+                *total += self.view_weight[channel][i] * passed;
             }
         }
         rgb
     }
 
-    /// The amounts of paper dye that make a neutral grey of this
-    /// reflectance. The paper's dyes aren't perfect, so equal amounts
-    /// aren't quite neutral; this finds the mix by Newton's method.
-    fn neutral_density(&self, reflectance: f32) -> [f32; 3] {
+    /// The amounts of print dye that make a neutral grey of this level,
+    /// relative to the print's white. The dyes aren't perfect, so equal
+    /// amounts aren't quite neutral; this finds the mix by Newton's
+    /// method.
+    fn neutral_density(&self, level: f32) -> [f32; 3] {
         const STEP: f32 = 1e-3;
-        let mut density = [-reflectance.log10(); 3];
+        let mut density = [-level.log10(); 3];
         for _ in 0..20 {
             let rgb = self.print_rgb(density);
-            let error = rgb.map(|value| (value - reflectance) as f64);
+            let error = rgb.map(|value| (value - level) as f64);
             let mut jacobian = [[0.0f64; 3]; 3];
             for dye in 0..3 {
                 let mut nudged = density;
@@ -444,23 +539,23 @@ fn normalise(weights: &mut [f32; SAMPLES]) {
     }
 }
 
-/// Linear RGB in `colour` of each wavelength reflected under D50. The eye
-/// adapts to the viewing light, so D50's white is carried to the D65 white
-/// both spaces share. This is the convention of ICC profiles: the file holds
-/// the colour relative to paper white, and `soup view` works out how it
-/// looks in a given room.
-fn view_weights(colour: ColourSpace) -> [[f32; SAMPLES]; 3] {
+/// Linear RGB in `colour` of each wavelength of `light`. The eye adapts to
+/// the light, so its white is carried to the D65 white both spaces share.
+/// This is the convention of ICC profiles: the file holds the colour
+/// relative to the print's white, and `soup view` works out how a paper
+/// print looks in a given room.
+fn view_weights(light: Light, colour: ColourSpace) -> [[f32; SAMPLES]; 3] {
     let to_rgb = match colour {
         ColourSpace::DisplayP3 => spectral::XYZ_TO_LINEAR_DISPLAY_P3,
         ColourSpace::Srgb => spectral::XYZ_TO_LINEAR_SRGB,
     };
     let mut xyz = [[0.0f32; 3]; SAMPLES];
     let mut white = [0.0f32; 3];
-    for i in 0..SAMPLES {
+    for (i, seen) in xyz.iter_mut().enumerate() {
         let cmf = spectral::cie_1931(wavelength(i));
         for channel in 0..3 {
-            xyz[i][channel] = D50[i] * cmf[channel];
-            white[channel] += xyz[i][channel];
+            seen[channel] = light.power(i) * cmf[channel];
+            white[channel] += seen[channel];
         }
     }
     let normalise_y = 1.0 / white[1];
@@ -524,11 +619,8 @@ const PRINTING_DENSITY: [[f32; SAMPLES]; 3] = [
     ],
 ];
 
-/// Log of the paper's spectral sensitivity: the red-sensitive
-/// (cyan-forming), green-sensitive (magenta-forming) and blue-sensitive
-/// (yellow-forming) layers, read from Endura's sheet. Wavelengths where
-/// the sheet draws no curve get `UNMEASURED`. Only each layer's shape
-/// matters, because the printer balances the layers.
+/// Log of the paper's spectral sensitivity, read from Endura's sheet, as
+/// `Material::log_sensitivity` describes.
 const PAPER_LOG_SENSITIVITY: [[f32; SAMPLES]; 3] = {
     const U: f32 = UNMEASURED;
     [
@@ -575,6 +667,53 @@ const PAPER_DYES: [[f32; SAMPLES]; 3] = [
 /// into the 10 nm samples: 650, 550 and 440 nm.
 const PAPER_DYE_PEAKS: [usize; 3] = [27, 17, 6];
 
+/// Log of the print film's spectral sensitivity, read from 2383's sheet,
+/// as `Material::log_sensitivity` describes. Below 400 nm the sheet draws
+/// two short curves for the red- and green-sensitive layers without saying
+/// which is which; they are small next to the blue-sensitive layer, and
+/// the negative's yellow dye takes most of that light anyway.
+const FILM_LOG_SENSITIVITY: [[f32; SAMPLES]; 3] = {
+    const U: f32 = UNMEASURED;
+    [
+        [
+            -1.05, -1.30, -3.00, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, -2.45, -2.33, -2.15,
+            -2.00, -1.90, -1.80, -1.75, -1.60, -1.43, -1.27, -1.12, -1.07, -1.18, -1.60, -2.80,
+        ],
+        [
+            -1.00, -2.20, U, U, U, U, U, -1.74, -1.60, -1.47, -1.30, -1.12, -1.00, -0.93, -0.90, -0.82,
+            -0.65, -0.18, -0.56, -1.13, -1.80, -3.00, U, U, U, U, U, U, U, U, U, U, U, U, U, U,
+        ],
+        [
+            -0.10, -0.22, -0.35, -0.18, -0.07, 0.10, 0.21, 0.32, 0.55, 0.50, -0.25, -0.87, -1.95, -3.00, U,
+            U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U,
+        ],
+    ]
+};
+
+/// Spectral density of the print film's cyan, magenta and yellow dyes,
+/// each scaled to a peak of 1, read from 2383's sheet.
+const FILM_DYES: [[f32; SAMPLES]; 3] = [
+    [
+        0.248, 0.266, 0.257, 0.239, 0.202, 0.156, 0.11, 0.083, 0.064, 0.046, 0.037, 0.032, 0.028, 0.028,
+        0.032, 0.055, 0.083, 0.128, 0.183, 0.257, 0.339, 0.45, 0.55, 0.67, 0.771, 0.862, 0.936, 0.982, 1.0,
+        0.991, 0.954, 0.89, 0.798, 0.706, 0.596, 0.486,
+    ],
+    [
+        0.046, 0.046, 0.057, 0.069, 0.086, 0.098, 0.086, 0.08, 0.103, 0.184, 0.299, 0.425, 0.575, 0.736,
+        0.862, 0.954, 1.0, 0.977, 0.874, 0.713, 0.517, 0.345, 0.23, 0.149, 0.092, 0.057, 0.046, 0.034, 0.023,
+        0.023, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011,
+    ],
+    [
+        0.237, 0.312, 0.475, 0.625, 0.8, 0.938, 1.0, 1.0, 0.95, 0.825, 0.65, 0.462, 0.325, 0.2, 0.125, 0.075,
+        0.05, 0.037, 0.037, 0.025, 0.025, 0.025, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012,
+        0.012, 0.012, 0.012, 0.012, 0.012, 0.012,
+    ],
+];
+
+/// Where each print film dye (cyan, magenta, yellow) absorbs most, as
+/// indexes into the 10 nm samples: 660, 540 and 450 nm.
+const FILM_DYE_PEAKS: [usize; 3] = [28, 16, 7];
+
 /// CIE standard illuminant D50, relative spectral power.
 const D50: [f32; SAMPLES] = [
     24.49, 29.87, 49.31, 56.51, 60.03, 57.82, 74.82, 87.25, 90.61, 91.37, 95.11, 91.96, 95.72, 96.61, 97.13,
@@ -610,7 +749,7 @@ mod tests {
 
     #[test]
     fn each_negative_dye_reads_as_one_in_its_own_channel() {
-        let spectra = Spectra::new(portra400());
+        let spectra = Spectra::new(&PAPER, portra400());
         for (channel, dye) in spectra.dye_density.iter().enumerate() {
             let reading = weighted_mean(dye, &PRINTING_DENSITY[channel]);
             assert!((reading - 1.0).abs() < 1e-4, "dye {channel} reads {reading}");
@@ -619,8 +758,11 @@ mod tests {
 
     #[test]
     fn the_mask_cancels_most_of_the_dyes_unwanted_density() {
-        let masked = Spectra::new(portra400());
-        let unmasked = Spectra::new(stock::by_name("phoenix200").expect("phoenix200 is a stock"));
+        let masked = Spectra::new(&PAPER, portra400());
+        let unmasked = Spectra::new(
+            &PAPER,
+            stock::by_name("phoenix200").expect("phoenix200 is a stock"),
+        );
         let crosstalk = |spectra: &Spectra| -> [[f32; 3]; 3] {
             std::array::from_fn(|channel| {
                 std::array::from_fn(|dye| {
@@ -642,7 +784,7 @@ mod tests {
     #[test]
     fn the_base_reads_as_the_datasheet_says() {
         let stock = portra400();
-        let spectra = Spectra::new(stock);
+        let spectra = Spectra::new(&PAPER, stock);
         for channel in 0..3 {
             let reading = weighted_mean(&spectra.base_density, &PRINTING_DENSITY[channel]);
             let published = stock.base_density[channel];
@@ -655,9 +797,9 @@ mod tests {
 
     #[test]
     fn an_srgb_print_is_the_p3_print_converted() {
-        let p3 = Spectra::new(portra400());
-        let mut srgb = Spectra::new(portra400());
-        srgb.view_weight = view_weights(ColourSpace::Srgb);
+        let p3 = Spectra::new(&PAPER, portra400());
+        let mut srgb = Spectra::new(&PAPER, portra400());
+        srgb.view_weight = view_weights(Light::D50, ColourSpace::Srgb);
         // A muted orange, inside both spaces.
         let paper_density = [0.3, 0.6, 0.8];
         let xyz = spectral::multiply(&spectral::LINEAR_DISPLAY_P3_TO_XYZ, p3.print_rgb(paper_density));
@@ -673,37 +815,51 @@ mod tests {
 
     #[test]
     fn paper_white_is_white() {
-        let rgb = Spectra::new(portra400()).print_rgb([0.0; 3]);
+        let rgb = Spectra::new(&PAPER, portra400()).print_rgb([0.0; 3]);
         for channel in rgb {
             assert!((channel - 1.0).abs() < 1e-5, "paper white came out as {rgb:?}");
         }
     }
 
-    /// What the `paper_print` kernel computes for one pixel, before
+    #[test]
+    fn clear_print_film_is_white() {
+        let rgb = Spectra::new(&FILM, portra400()).print_rgb([0.0; 3]);
+        for channel in rgb {
+            assert!((channel - 1.0).abs() < 1e-5, "clear film came out as {rgb:?}");
+        }
+    }
+
+    /// What the `optical_print` kernel computes for one pixel, before
     /// encoding.
-    fn print_pixel(params: &PrintParams, dye: [f32; 3]) -> [f32; 3] {
+    fn print_pixel(material: &'static Material, params: &PrintParams, dye: [f32; 3]) -> [f32; 3] {
         let spectra = Spectra {
             dye_density: params.dye_density,
             base_density: params.base_density,
             exposure_weight: params.exposure_weight,
-            paper_dye: params.paper_dye,
+            print_dye: params.print_dye,
             view_weight: params.view_weight,
+            material,
         };
-        let exposure = spectra.paper_log_exposure(dye);
-        let paper = std::array::from_fn(|layer| {
-            let midpoint = params.paper_midpoint[layer];
-            params.paper_range[layer] / (1.0 + (-params.paper_slope * (exposure[layer] - midpoint)).exp())
+        let exposure = spectra.print_log_exposure(dye);
+        let print = std::array::from_fn(|layer| {
+            let midpoint = params.print_midpoint[layer];
+            params.print_range[layer] / (1.0 + (-params.print_slope * (exposure[layer] - midpoint)).exp())
         });
-        spectra.print_rgb(paper)
+        spectra.print_rgb(print)
     }
 
-    #[test]
-    fn a_grey_scale_prints_neutral() {
+    /// Prints a grey scale of portra400 on `material` and checks that it
+    /// comes out neutral, with middle grey at the material's grey.
+    fn check_grey_scale(material: &'static Material) {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
-        let params = print_params(stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+        let params = print_params(material, stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
         for stops in [-4.0f32, -2.0, 0.0, 2.0, 4.0] {
-            let rgb = print_pixel(&params, layer_densities(&curves, GREY * 2f32.powf(stops)));
+            let rgb = print_pixel(
+                material,
+                &params,
+                layer_densities(&curves, GREY * 2f32.powf(stops)),
+            );
             let mean = rgb.iter().sum::<f32>() / 3.0;
             for channel in rgb {
                 // Real prints cross over a little at the ends of the scale
@@ -715,28 +871,71 @@ mod tests {
                 );
             }
             if stops == 0.0 {
-                assert!((mean - GREY).abs() < 1e-3, "middle grey printed as {rgb:?}");
+                assert!(
+                    (mean - material.grey).abs() < 1e-3,
+                    "middle grey printed as {rgb:?}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn a_grey_scale_prints_neutral_on_paper() {
+        check_grey_scale(&PAPER);
+    }
+
+    #[test]
+    fn a_grey_scale_prints_neutral_on_film() {
+        check_grey_scale(&FILM);
+    }
+
+    #[test]
+    fn print_film_is_more_contrasty_than_paper() {
+        let stock = portra400();
+        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        // How many times brighter a stop over grey prints than a stop
+        // under, in green.
+        let contrast = |material: &'static Material| {
+            let params = print_params(material, stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+            let over = print_pixel(material, &params, layer_densities(&curves, GREY * 2.0))[1];
+            let under = print_pixel(material, &params, layer_densities(&curves, GREY / 2.0))[1];
+            over / under
+        };
+        let (paper, film) = (contrast(&PAPER), contrast(&FILM));
+        assert!(
+            film > 1.2 * paper,
+            "two stops print {film:.2} times apart on film, {paper:.2} on paper"
+        );
     }
 
     #[test]
     fn a_brighter_print_exposure_prints_lighter() {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
-        let normal = print_params(stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
-        let brighter = print_params(stock, &curves, 1.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+        let normal = print_params(&PAPER, stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+        let brighter = print_params(&PAPER, stock, &curves, 1.0, 1.0, ColourSpace::DisplayP3, 1, 1);
         let grey = layer_densities(&curves, GREY);
         let half_grey = layer_densities(&curves, GREY / 2.0);
         // A stop more at the printer gives the print of a stop more at the
         // camera.
-        let printed = print_pixel(&brighter, half_grey)[1];
-        let expected = print_pixel(&normal, grey)[1];
+        let printed = print_pixel(&PAPER, &brighter, half_grey)[1];
+        let expected = print_pixel(&PAPER, &normal, grey)[1];
         assert!((printed - expected).abs() < 0.01, "{printed} against {expected}");
     }
 
     #[test]
-    fn the_gpu_prints_as_the_cpu_does() {
+    fn the_gpu_prints_paper_as_the_cpu_does() {
+        check_gpu_print(&PAPER);
+    }
+
+    #[test]
+    fn the_gpu_prints_film_as_the_cpu_does() {
+        check_gpu_print(&FILM);
+    }
+
+    /// Prints a few colours of portra400 on `material` on the GPU and on
+    /// the CPU, and checks they agree.
+    fn check_gpu_print(material: &'static Material) {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
         let exposures = [GREY / 16.0, GREY / 2.0, GREY, GREY * 4.0, GREY * 30.0];
@@ -749,7 +948,16 @@ mod tests {
                 [cyan * 1.2, magenta, yellow * 0.8]
             })
             .collect();
-        let params = print_params(stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, pixels.len(), 1);
+        let params = print_params(
+            material,
+            stock,
+            &curves,
+            0.0,
+            1.0,
+            ColourSpace::DisplayP3,
+            pixels.len(),
+            1,
+        );
 
         let gpu = crate::gpu::Gpu::open().expect("this Mac has a GPU");
         let density = gpu.floats(3 * pixels.len()).expect("a density buffer");
@@ -764,7 +972,7 @@ mod tests {
         let commands = gpu.command_buffer().expect("a command buffer");
         gpu.dispatch(
             &commands,
-            &gpu.paper_print,
+            &gpu.optical_print,
             &[&density, &output],
             &params,
             [pixels.len(), 1, 1],
@@ -775,7 +983,7 @@ mod tests {
         let printed = unsafe { crate::gpu::floats(&output) };
 
         for (index, dye) in pixels.iter().enumerate() {
-            let expected = print_pixel(&params, *dye).map(|value| {
+            let expected = print_pixel(material, &params, *dye).map(|value| {
                 let value = value.clamp(0.0, 1.0);
                 if value <= 0.0031308 {
                     12.92 * value
@@ -796,7 +1004,7 @@ mod tests {
 
     #[test]
     fn the_neutral_mix_is_grey() {
-        let spectra = Spectra::new(portra400());
+        let spectra = Spectra::new(&PAPER, portra400());
         let density = spectra.neutral_density(GREY);
         let rgb = spectra.print_rgb(density);
         for channel in rgb {

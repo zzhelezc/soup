@@ -45,7 +45,7 @@ use crate::Medium;
 use crate::decode::White;
 use crate::develop::Settings;
 use crate::optics;
-use crate::video::{self, Log, Rendered};
+use crate::video::{self, Log, Rendered, Span};
 use crate::view::{self, MARGIN, Mount, STATUS_HEIGHT, ScreenInfo};
 use pair::Pair;
 use panel::{Controls, PANEL_WIDTH};
@@ -119,16 +119,11 @@ struct Options {
 }
 
 impl Choices {
-    /// The choices `soup edit` starts with when given no options.
-    fn defaults() -> Result<Choices> {
+    /// The choices `soup edit` starts with when given no options, for a
+    /// photo or a clip.
+    fn defaults(medium: Medium) -> Result<Choices> {
         let options = Options::try_parse_from(["soup"])?;
-        Choices::new(
-            &options.film,
-            options.saving,
-            options.viewing,
-            Log::Auto,
-            Medium::Photo,
-        )
+        Choices::new(&options.film, options.saving, options.viewing, Log::Auto, medium)
     }
 
     pub(crate) fn new(
@@ -287,7 +282,6 @@ fn open(
         };
         Timeline::new(mtm, &content, strip, &target, clip.frames, clip.frame_rate)
     });
-    let defaults = Choices::defaults()?.settings;
     let showing = Showing {
         picture: Picture::Print,
         on_paper: true,
@@ -298,6 +292,7 @@ fn open(
         Some(_) => Medium::Video,
         None => Medium::Photo,
     };
+    let defaults = Choices::defaults(medium)?.settings;
     let controls = Controls::build(mtm, &content, &target, &choices, showing, &defaults, medium)?;
     controls.show_editing(None);
     // Shown in compare mode, over the mount.
@@ -459,6 +454,33 @@ define_class!(
         #[unsafe(method(stopRendering:))]
         fn stop_rendering(&self, _sender: Option<&AnyObject>) {
             self.with_editor(Editor::stop_rendering);
+        }
+
+        #[unsafe(method(renderFrom:))]
+        fn render_from(&self, _sender: Option<&AnyObject>) {
+            self.with_editor(|editor| {
+                if let Some(timeline) = &mut editor.timeline {
+                    timeline.start_here();
+                }
+            });
+        }
+
+        #[unsafe(method(renderTo:))]
+        fn render_to(&self, _sender: Option<&AnyObject>) {
+            self.with_editor(|editor| {
+                if let Some(timeline) = &mut editor.timeline {
+                    timeline.end_here();
+                }
+            });
+        }
+
+        #[unsafe(method(renderWhole:))]
+        fn render_whole(&self, _sender: Option<&AnyObject>) {
+            self.with_editor(|editor| {
+                if let Some(timeline) = &mut editor.timeline {
+                    timeline.render_whole();
+                }
+            });
         }
     }
 );
@@ -853,8 +875,9 @@ impl Editor {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if self.timeline.is_some() {
-            self.render(path, &name);
+        if let Some(timeline) = &self.timeline {
+            let span = timeline.span();
+            self.render(path, &name, span);
             return;
         }
         let mut settings = self.choices.settings.clone();
@@ -869,9 +892,9 @@ impl Editor {
         self.set_status(&format!("Developing {name} at full size…"));
     }
 
-    /// Starts rendering the clip at `path`, called `name`, with the
-    /// selected edit.
-    fn render(&mut self, path: PathBuf, name: &str) {
+    /// Starts rendering the frames of the clip in `span` to `path`, called
+    /// `name`, with the selected edit.
+    fn render(&mut self, path: PathBuf, name: &str, span: Span) {
         if self.rendering.is_some() {
             self.set_status("A render is already running; stop it to start another");
             return;
@@ -882,6 +905,7 @@ impl Editor {
             optics: self.choices.optics,
             settings: self.choices.settings.clone(),
             meter_at: self.at(),
+            span,
             path,
         };
         match Rendering::start(job) {
@@ -925,12 +949,14 @@ fn develop_key(settings: &Settings, white: White) -> String {
         printing,
         paper_colour: _,
         negative: _,
+        weave,
+        flicker,
     } = settings;
     // The colour space and the negative are left out: previews are always
     // Display P3, and the worker decides whether to develop the negative.
     format!(
         "{} {exposure_stops} {push_stops} {seed} {frame_long_mm} {clip_boost} {print_stops} {print_contrast} \
-         {auto_print} {printing:?} {white:?}",
+         {auto_print} {printing:?} {white:?} {weave} {flicker}",
         stock.name
     )
 }

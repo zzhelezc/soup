@@ -22,7 +22,7 @@ use crate::gpu::Gpu;
 use crate::image_file::{self, ColourSpace};
 use crate::optics::{self, Models};
 use crate::spectral;
-use crate::video::{self, Clip, Log};
+use crate::video::{self, Clip, Log, gate};
 use crate::view::{self, LinearImage, MAT_REFLECTANCE};
 
 /// Longer side of the preview, in pixels.
@@ -401,8 +401,14 @@ impl Developer {
         let (scene, frame) = self
             .previews
             .scene(edit.white, settings.stock.balance_kelvin, at)?;
-        settings.seed = settings.seed.wrapping_add(frame as u32);
-        let frame = Rc::new(develop::develop(&self.gpu, &mut self.models, &scene, &settings)?);
+        // A photo is frame 0 of a clip that doesn't weave or flicker.
+        let frame_settings = gate::frame_settings(&settings, frame);
+        let mut developed = develop::develop(&self.gpu, &mut self.models, &scene, &frame_settings)?;
+        let offset = gate::weave(&settings, frame, developed.width, developed.height);
+        if offset != (gate::Offset { x: 0.0, y: 0.0 }) {
+            developed.image = gate::shifted(&developed.image, developed.width, developed.height, offset);
+        }
+        let frame = Rc::new(developed);
         self.developed.push((made_for, frame.clone()));
         Ok(frame)
     }
@@ -687,6 +693,8 @@ mod tests {
             printing: Printing::Paper,
             paper_colour: ColourSpace::DisplayP3,
             negative: false,
+            weave: 0.0,
+            flicker: 0.0,
         }
     }
 

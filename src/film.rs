@@ -314,7 +314,7 @@ pub fn uniform(bits: u32) -> f32 {
 /// accurate to about 1e-9, which is plenty for a 256-step size table.
 // The coefficients are Acklam's, digit for digit.
 #[allow(clippy::excessive_precision)]
-fn inverse_normal_cdf(p: f64) -> f64 {
+pub fn inverse_normal_cdf(p: f64) -> f64 {
     const A: [f64; 6] = [
         -3.969683028665376e1,
         2.209460984245205e2,

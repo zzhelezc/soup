@@ -28,7 +28,7 @@ pub struct Gpu {
     pub blur_rows: Pipeline,
     pub blur_columns: Pipeline,
     pub scan: Pipeline,
-    pub paper_print: Pipeline,
+    pub optical_print: Pipeline,
     pub negative: Pipeline,
 }
 
@@ -60,7 +60,7 @@ impl Gpu {
             blur_rows: pipeline("blur_rows")?,
             blur_columns: pipeline("blur_columns")?,
             scan: pipeline("scan")?,
-            paper_print: pipeline("paper_print")?,
+            optical_print: pipeline("optical_print")?,
             negative: pipeline("negative")?,
             device,
             queue,

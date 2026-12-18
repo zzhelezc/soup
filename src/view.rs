@@ -378,6 +378,7 @@ impl Picture {
             Some(notes) => {
                 let printed = match notes.printed {
                     Printing::Paper => "printed on paper",
+                    Printing::Film => "printed on film",
                     Printing::Scanner => "scanned",
                 };
                 format!("{} {printed}", notes.stock)

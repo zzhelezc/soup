@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use crate::develop::Settings;
 use crate::gpu::Gpu;
 use crate::optics::{self, Models};
-use crate::video::{self, Clip, Log, Progress, Rendered};
+use crate::video::{self, Clip, Log, Progress, Rendered, Span};
 
 /// A render in progress.
 pub(super) struct Rendering {
@@ -45,6 +45,8 @@ pub(super) struct Job {
     pub(super) settings: Settings,
     /// The frame the lab meters, in seconds from the start.
     pub(super) meter_at: f64,
+    /// The frames to render.
+    pub(super) span: Span,
     pub(super) path: PathBuf,
 }
 
@@ -103,12 +105,20 @@ fn render(job: &Job, stop: &AtomicBool, report: &dyn Fn(Update)) -> Result<Rende
             print_correction_stops: printing.print_stops - job.settings.print_stops,
         });
     }
-    video::render(&gpu, &mut models, &clip, &printing, &job.path, |progress| {
-        report(Update::Progress(*progress));
-        if stop.load(Ordering::Relaxed) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
+    video::render(
+        &gpu,
+        &mut models,
+        &clip,
+        job.span,
+        &printing,
+        &job.path,
+        |progress| {
+            report(Update::Progress(*progress));
+            if stop.load(Ordering::Relaxed) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
 }

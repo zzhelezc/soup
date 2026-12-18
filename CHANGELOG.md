@@ -19,6 +19,26 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Added
+
+- `--print film` prints onto cinema print film modelled on Kodak Vision
+  Color Print Film 2383 and projects it with a xenon lamp: far more
+  contrasty than paper, with deep blacks and dense colours. **Printed** in
+  `soup edit` has it too.
+- Clips weave and flicker, as film does in the camera and projector:
+  `--weave` and `--flicker`, and **Gate weave** and **Flicker** in
+  `soup edit`. Weave is set on the film, so Super 8 weaves more for its
+  size than Super 35.
+- `--from` and `--to` render part of a clip, and **Start here**, **End
+  here** and **Whole clip** on `soup edit`'s timeline do the same. The
+  part comes out as it does in a render of the whole clip, with its sound.
+
+### Changed
+
+- Clips print on film by default, and weave and flicker; photos still
+  print on paper.
+- `soup edit` resets sliders to a clip's defaults when editing a clip.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

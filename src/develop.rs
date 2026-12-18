@@ -61,10 +61,17 @@ pub struct Settings {
     /// print exposure, as labs do frame by frame.
     pub auto_print: bool,
     pub printing: Printing,
-    /// The colour space of a paper print. Scans are always sRGB.
+    /// The colour space of a print on paper or film. Scans are always
+    /// sRGB.
     pub paper_colour: ColourSpace,
     /// Whether to render the negative as well as the print.
     pub negative: bool,
+    /// How much a clip's frames weave, as a multiple of a well-kept
+    /// camera's and projector's. Photos ignore it.
+    pub weave: f32,
+    /// How much a clip's frames flicker, as a multiple of a well-kept
+    /// camera's. Photos ignore it.
+    pub flicker: f32,
 }
 
 /// How a colour negative becomes a positive. Black-and-white negatives
@@ -76,6 +83,11 @@ pub enum Printing {
     /// sensitivities shape the colour, and the negative's contrast carries
     /// through to the print.
     Paper,
+    /// Printed onto cinema print film modelled on Kodak 2383 and projected
+    /// with a xenon lamp, as films were shown before digital cinema. Print
+    /// film is far more contrasty than paper, with deep blacks and dense
+    /// colours, and middle grey projects at a tenth of white.
+    Film,
     /// Scanned and inverted channel by channel, as a lab scanner does,
     /// which takes back some of the negative's contrast and its colour
     /// crossovers.
@@ -504,11 +516,18 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     let scan = scan_params(stock, &curves, settings, print_stops, width, height);
     let printed = match (settings.printing, stock.kind) {
         (Printing::Paper, Kind::ColourNegative) => Printing::Paper,
+        (Printing::Film, Kind::ColourNegative) => Printing::Film,
         (Printing::Scanner, _) | (_, Kind::BlackAndWhite) => Printing::Scanner,
     };
     match printed {
-        Printing::Paper => {
+        Printing::Paper | Printing::Film => {
+            let material = if printed == Printing::Film {
+                &print::FILM
+            } else {
+                &print::PAPER
+            };
             let params = print::print_params(
+                material,
                 stock,
                 &curves,
                 print_stops,
@@ -519,7 +538,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
             );
             gpu.dispatch(
                 &commands,
-                &gpu.paper_print,
+                &gpu.optical_print,
                 &[&density, &output],
                 &params,
                 [width, height, 1],
@@ -570,7 +589,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
         pitch_um,
         image,
         colour: match printed {
-            Printing::Paper => settings.paper_colour,
+            Printing::Paper | Printing::Film => settings.paper_colour,
             Printing::Scanner => ColourSpace::Srgb,
         },
         printed,
@@ -803,6 +822,8 @@ mod tests {
             printing: Printing::Scanner,
             paper_colour: ColourSpace::DisplayP3,
             negative: true,
+            weave: 0.0,
+            flicker: 0.0,
         }
     }
 

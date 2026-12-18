@@ -109,9 +109,11 @@ pub fn write(
 /// negative, if it has one, beside it as `<print>-negative.tif`. Returns the
 /// paths saved, the print's first.
 pub fn save_print(path: &Path, frame: &Developed, stock: &Stock) -> Result<Vec<PathBuf>> {
+    // A paper print is matched to the light it is seen in; a film print
+    // and a scan are made to be seen as they are.
     let illuminance = match frame.printed {
         Printing::Paper => Some(appearance::PRINT_ILLUMINANCE),
-        Printing::Scanner => None,
+        Printing::Film | Printing::Scanner => None,
     };
     let notes = Notes {
         stock: stock.name.to_owned(),
@@ -141,6 +143,7 @@ pub fn read_notes(source: &CGImageSource) -> Option<Notes> {
     };
     let printed = match text("Print")?.as_str() {
         "paper" => Printing::Paper,
+        "film" => Printing::Film,
         "scanner" => Printing::Scanner,
         _ => return None,
     };
@@ -169,6 +172,7 @@ fn xmp(notes: &Notes) -> Result<CFRetained<CGMutableImageMetadata>> {
 
     let printed = match notes.printed {
         Printing::Paper => "paper",
+        Printing::Film => "film",
         Printing::Scanner => "scanner",
     };
     let mut values = vec![
