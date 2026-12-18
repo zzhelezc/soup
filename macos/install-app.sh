@@ -6,7 +6,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 cargo build --release
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+# The first `version = "…"` line, which may have a comment after it.
+version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+if [ -z "$version" ]; then
+	echo "error: no version found in Cargo.toml" >&2
+	exit 1
+fi
 app="${1:-$HOME/Applications}/soup.app"
 
 rm -rf "$app"

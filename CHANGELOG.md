@@ -19,6 +19,11 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Fixed
+
+- `macos/install-app.sh` writes soup's version into soup.app. It left it
+  empty, because the version line in `Cargo.toml` has a comment after it.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
