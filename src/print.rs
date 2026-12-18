@@ -29,6 +29,7 @@
 //! few hundredths in density and a few nanometres in wavelength.
 
 use crate::film::{Curves, GREY};
+use crate::image_file::ColourSpace;
 use crate::spectral;
 use crate::stock::{Mask, Stock};
 
@@ -102,8 +103,10 @@ pub struct PrintParams {
     pub paper_range: [f32; 3],
     /// Density of one unit of each paper dye (cyan, magenta, yellow).
     pub paper_dye: [[f32; SAMPLES]; 3],
-    /// Linear sRGB of each wavelength reflected from the print under D50,
-    /// adapted to D65. Each row sums to 1, so paper white is sRGB white.
+    /// Linear Display P3 of each wavelength reflected from the print under
+    /// D50, adapted to D65. Each row sums to 1, so paper white is P3 white.
+    /// Display P3 holds the paper's deepest cyans and greens, which sRGB
+    /// would clip.
     pub view_weight: [[f32; SAMPLES]; 3],
 }
 
@@ -125,6 +128,7 @@ pub fn print_params(
     curves: &Curves,
     print_stops: f32,
     contrast: f32,
+    colour: ColourSpace,
     width: usize,
     height: usize,
 ) -> PrintParams {
@@ -169,7 +173,9 @@ pub fn print_params(
         paper_slope,
         paper_range,
         paper_dye: spectra.paper_dye,
-        view_weight: spectra.view_weight,
+        // The balance above works in Display P3, and a neutral is neutral in
+        // either space, so only the output changes.
+        view_weight: view_weights(colour),
     }
 }
 
@@ -225,7 +231,7 @@ impl Spectra {
             base_density,
             exposure_weight,
             paper_dye: PAPER_DYES,
-            view_weight: view_weights(),
+            view_weight: view_weights(ColourSpace::DisplayP3),
         }
     }
 
@@ -362,7 +368,7 @@ impl Spectra {
         exposure.map(f32::log10)
     }
 
-    /// Linear sRGB of a print with these amounts of cyan, magenta and
+    /// Linear Display P3 of a print with these amounts of cyan, magenta and
     /// yellow paper dye.
     fn print_rgb(&self, paper_density: [f32; 3]) -> [f32; 3] {
         let mut rgb = [0.0f32; 3];
@@ -438,9 +444,16 @@ fn normalise(weights: &mut [f32; SAMPLES]) {
     }
 }
 
-/// Linear sRGB of each wavelength reflected under D50. The eye adapts to
-/// the viewing light, so D50's white is carried to sRGB's D65 white.
-fn view_weights() -> [[f32; SAMPLES]; 3] {
+/// Linear RGB in `colour` of each wavelength reflected under D50. The eye
+/// adapts to the viewing light, so D50's white is carried to the D65 white
+/// both spaces share. This is the convention of ICC profiles: the file holds
+/// the colour relative to paper white, and `soup view` works out how it
+/// looks in a given room.
+fn view_weights(colour: ColourSpace) -> [[f32; SAMPLES]; 3] {
+    let to_rgb = match colour {
+        ColourSpace::DisplayP3 => spectral::XYZ_TO_LINEAR_DISPLAY_P3,
+        ColourSpace::Srgb => spectral::XYZ_TO_LINEAR_SRGB,
+    };
     let mut xyz = [[0.0f32; 3]; SAMPLES];
     let mut white = [0.0f32; 3];
     for i in 0..SAMPLES {
@@ -455,12 +468,12 @@ fn view_weights() -> [[f32; SAMPLES]; 3] {
     let mut weights = [[0.0f32; SAMPLES]; 3];
     for i in 0..SAMPLES {
         let adapted = spectral::multiply(&adapt, xyz[i].map(|value| value * normalise_y));
-        let rgb = spectral::multiply(&spectral::XYZ_TO_LINEAR_SRGB, adapted);
+        let rgb = spectral::multiply(&to_rgb, adapted);
         for channel in 0..3 {
             weights[channel][i] = rgb[channel];
         }
     }
-    // The adaptation lands within a fraction of a percent of sRGB white;
+    // The adaptation lands within a fraction of a percent of D65 white;
     // normalising makes paper white exactly white.
     for row in &mut weights {
         normalise(row);
@@ -641,14 +654,32 @@ mod tests {
     }
 
     #[test]
-    fn paper_white_is_srgb_white() {
+    fn an_srgb_print_is_the_p3_print_converted() {
+        let p3 = Spectra::new(portra400());
+        let mut srgb = Spectra::new(portra400());
+        srgb.view_weight = view_weights(ColourSpace::Srgb);
+        // A muted orange, inside both spaces.
+        let paper_density = [0.3, 0.6, 0.8];
+        let xyz = spectral::multiply(&spectral::LINEAR_DISPLAY_P3_TO_XYZ, p3.print_rgb(paper_density));
+        let converted = spectral::multiply(&spectral::XYZ_TO_LINEAR_SRGB, xyz);
+        let direct = srgb.print_rgb(paper_density);
+        for channel in 0..3 {
+            assert!(
+                (converted[channel] - direct[channel]).abs() < 0.005,
+                "the sRGB print was {direct:?}, the P3 print converted {converted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paper_white_is_white() {
         let rgb = Spectra::new(portra400()).print_rgb([0.0; 3]);
         for channel in rgb {
             assert!((channel - 1.0).abs() < 1e-5, "paper white came out as {rgb:?}");
         }
     }
 
-    /// What the `paper_print` kernel computes for one pixel, before sRGB
+    /// What the `paper_print` kernel computes for one pixel, before
     /// encoding.
     fn print_pixel(params: &PrintParams, dye: [f32; 3]) -> [f32; 3] {
         let spectra = Spectra {
@@ -670,7 +701,7 @@ mod tests {
     fn a_grey_scale_prints_neutral() {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
-        let params = print_params(stock, &curves, 0.0, 1.0, 1, 1);
+        let params = print_params(stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
         for stops in [-4.0f32, -2.0, 0.0, 2.0, 4.0] {
             let rgb = print_pixel(&params, layer_densities(&curves, GREY * 2f32.powf(stops)));
             let mean = rgb.iter().sum::<f32>() / 3.0;
@@ -693,8 +724,8 @@ mod tests {
     fn a_brighter_print_exposure_prints_lighter() {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
-        let normal = print_params(stock, &curves, 0.0, 1.0, 1, 1);
-        let brighter = print_params(stock, &curves, 1.0, 1.0, 1, 1);
+        let normal = print_params(stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+        let brighter = print_params(stock, &curves, 1.0, 1.0, ColourSpace::DisplayP3, 1, 1);
         let grey = layer_densities(&curves, GREY);
         let half_grey = layer_densities(&curves, GREY / 2.0);
         // A stop more at the printer gives the print of a stop more at the
@@ -718,7 +749,7 @@ mod tests {
                 [cyan * 1.2, magenta, yellow * 0.8]
             })
             .collect();
-        let params = print_params(stock, &curves, 0.0, 1.0, pixels.len(), 1);
+        let params = print_params(stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, pixels.len(), 1);
 
         let gpu = crate::gpu::Gpu::open().expect("this Mac has a GPU");
         let density = gpu.floats(3 * pixels.len()).expect("a density buffer");

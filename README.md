@@ -74,6 +74,9 @@ soup develop in.dng --exposure 1 --push 1     # overexpose a stop, push a stop
 soup develop in.dng -o out.tif                # 16-bit TIFF
 soup develop in.dng --negative                # also save the negative
 soup develop in.dng --print scanner           # invert like a lab scanner instead
+soup develop in.dng --colour srgb             # save the print in sRGB, not Display P3
+soup develop in.dng --view                    # open the print in the viewer
+soup view R0011448-portra400.jpg              # see a print as it looks on paper
 soup microscope in.dng --at 0.5,0.3           # magnify the grain
 soup curve --stock gold200 --push 2           # print a characteristic curve
 ```
@@ -105,8 +108,11 @@ from 380 to 730 nm:
    so the stock's middle grey prints as a neutral grey.
 4. The paper's characteristic curve turns each layer's exposure into an
    amount of its dye. The paper's dye spectra give the print's reflectance,
-   and the CIE observer under D50 turns that into sRGB, with the paper's
-   white as white.
+   and the CIE observer under D50 turns that into Display P3, with the
+   paper's white as white. P3 holds the paper's deepest cyans and greens,
+   which sRGB would clip. The file carries the P3 profile, so every Mac app
+   shows it right. `--colour srgb` saves it in sRGB instead, for software
+   that ignores colour profiles.
 
 So the paper's own dyes shape the colour, and the negative's contrast reaches
 the print in full. Phoenix, at gamma 1.2, prints harsh and saturated, as
@@ -141,6 +147,56 @@ inter-image effects to make up for the print dyes' unwanted absorptions; how
 far is not published, and soup cancels the print's colour crosstalk fully at
 middle grey. Without it a ColorChecker keeps about two-thirds of its chroma;
 with it Portra keeps 85% and Ektar 90%.
+
+## Viewing
+
+A print file holds colour relative to paper white, as colour-managed files
+do, so on a screen the paper glows like the screen's own white. A real print
+doesn't: under 500 lux, the light ISO 3664 sets for judging prints, paper is
+about 160 cd/m², and a screen is often far brighter. The light is D50, not the
+screen's D65, and the room around a print is as bright as the print, where a
+screen is often the brightest thing in its room.
+
+`soup view` shows a print as it would look on paper:
+
+```bash
+soup view R0011448-portra400.jpg                        # one print
+soup view developed/*.jpg                               # ← and → step through them
+soup view print.jpg --display-white 300 --room dark      # say what soup can't detect
+```
+
+soup's paper prints record in their metadata (XMP, in soup's own namespace)
+the stock, how they were printed, and the light they are meant to be seen in.
+The viewer reads that and what macOS says about the screen:
+
+- the screen's name and colour profile. macOS colour-manages the window
+  through the profile.
+- on Apple's XDR screens, the luminance of the screen's white. macOS gives a
+  window that asks for HDR the headroom between the white and the panel's
+  1600 cd/m² peak, so white is 1600 / headroom.
+
+Then it shows paper white at the luminance real paper would have, if the
+screen gets that bright, on a grey mat that stands for a wall in the same
+room. CAM16, the colour appearance model in CIECAM16, works out how each
+colour of the print looks in the print's room and finds the colour that
+looks the same on the screen in its room. It keeps lightness, colourfulness
+and hue. Lightness is relative to paper, so a dim or dark room around the
+screen gets the extra contrast it needs. Colourfulness grows with luminance,
+so a screen that can't reach the print's brightness gets more chroma to make
+up. And the eye only partly adapts to D50, so paper looks a little warm, as
+it does in a viewing booth.
+
+In the window, `↑` and `↓` change the light on the print, `M` switches
+between the print as on paper and as the file says, `←` and `→` step through
+the files, and `Esc` closes it. The status line says what the viewer found
+and assumed. Images soup didn't print on paper are shown as their colour
+profile says.
+
+What soup can't detect: the brightness of screens other than XDR ones (it
+assumes 160 cd/m², the white ISO 12646 recommends for comparing screens with
+prints; `--display-white` says otherwise), True Tone, Night Shift, a
+reference mode's white, and the room's light (`--room lit|dim|dark`; dim by
+default).
 
 ## Stocks
 
@@ -286,6 +342,9 @@ Among them:
   0.5%.
 - Every stock's density rises with exposure.
 - Pushing raises density.
+- soup's CAM16 agrees with the published worked example, and comes back to
+  the colour it started from.
+- Prints keep their metadata in JPEG, PNG and TIFF.
 
 The tests need a Mac with Metal and Core ML.
 
@@ -321,6 +380,12 @@ The tests need a Mac with Metal and Core ML.
   negative uses Vision3's dyes and an ideal mask, so stocks differ in the
   print through their sensitivities, contrast, D-min and inter-image
   effects, not their dyes.
+- **The viewer's paper is a perfect white.** soup's paper has no base
+  density or optical brighteners, so its white is as bright as a white
+  card; real paper reflects about 90% and is slightly blue.
+- **The appearance match is a model.** CAM16 predicts average observers in
+  simple scenes, and soup assumes a mid-grey room around both the print and
+  the screen.
 - **The full frame blurs dye clouds and scanner optics together**
   (`scan_spread_um`), while the microscope draws each crystal's own dye cloud.
 

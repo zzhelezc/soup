@@ -10,6 +10,7 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use crate::decode::Scene;
 use crate::film::{self, Curves, GREY, SizeTable};
 use crate::gpu::{self, Buffer, Gpu};
+use crate::image_file::ColourSpace;
 use crate::optics::{Models, Network, Placement};
 use crate::print;
 use crate::stock::{Kind, Stock};
@@ -60,6 +61,8 @@ pub struct Settings {
     /// print exposure, as labs do frame by frame.
     pub auto_print: bool,
     pub printing: Printing,
+    /// The colour space of a paper print. Scans are always sRGB.
+    pub paper_colour: ColourSpace,
     /// Whether to render the negative as well as the print.
     pub negative: bool,
 }
@@ -86,8 +89,13 @@ pub struct Developed {
     pub height: usize,
     /// Size of one pixel on the film, in micrometres.
     pub pitch_um: f32,
-    /// The print, sRGB-encoded RGBA, row by row.
+    /// The print, RGBA encoded with the sRGB curve, row by row.
     pub image: Vec<f32>,
+    /// The colour space of `image`.
+    pub colour: ColourSpace,
+    /// How the print was made. Only colour negatives go onto colour paper;
+    /// black-and-white negatives always print on the scanner's curve.
+    pub printed: Printing,
     /// The negative on a light table, in the same form, if it was asked
     /// for.
     pub negative: Option<Vec<f32>>,
@@ -494,13 +502,18 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     let output = gpu.floats(pixels * 4)?;
     let print_stops = settings.print_stops + report.print_correction_stops;
     let scan = scan_params(stock, &curves, settings, print_stops, width, height);
-    match (settings.printing, stock.kind) {
-        (Printing::Paper, Kind::ColourNegative) => {
+    let printed = match (settings.printing, stock.kind) {
+        (Printing::Paper, Kind::ColourNegative) => Printing::Paper,
+        (Printing::Scanner, _) | (_, Kind::BlackAndWhite) => Printing::Scanner,
+    };
+    match printed {
+        Printing::Paper => {
             let params = print::print_params(
                 stock,
                 &curves,
                 print_stops,
                 settings.print_contrast,
+                settings.paper_colour,
                 width,
                 height,
             );
@@ -512,7 +525,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
                 [width, height, 1],
             )?;
         }
-        (Printing::Scanner, _) | (_, Kind::BlackAndWhite) => {
+        Printing::Scanner => {
             gpu.dispatch(
                 &commands,
                 &gpu.scan,
@@ -556,6 +569,11 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
         height,
         pitch_um,
         image,
+        colour: match printed {
+            Printing::Paper => settings.paper_colour,
+            Printing::Scanner => ColourSpace::Srgb,
+        },
+        printed,
         negative,
         fields: Fields {
             exposure,
@@ -783,6 +801,7 @@ mod tests {
             print_contrast: 1.0,
             auto_print: false,
             printing: Printing::Scanner,
+            paper_colour: ColourSpace::DisplayP3,
             negative: true,
         }
     }

@@ -487,7 +487,8 @@ kernel void paper_print(
     float3 range = float3(p.paper_range[0], p.paper_range[1], p.paper_range[2]);
     float3 paper = range / (1.0 + exp(-p.paper_slope * (log_exposure - midpoint)));
 
-    // The print's reflectance under the viewing light, as sRGB.
+    // The print's reflectance under the viewing light, as Display P3. P3
+    // shares sRGB's transfer curve, so srgb_encode encodes it too.
     float3 rgb = float3(0.0);
     for (uint i = 0; i < PRINT_SAMPLES; i++) {
         float3 unit = float3(p.paper_dye[0][i], p.paper_dye[1][i], p.paper_dye[2][i]);

@@ -175,7 +175,22 @@ pub(crate) const XYZ_TO_LINEAR_SRGB: [[f32; 3]; 3] = [
     [0.0557, -0.2040, 1.0570],
 ];
 
-const D65_WHITE: [f32; 3] = [0.95047, 1.0, 1.08883];
+/// From CIE XYZ to linear Display P3, whose primaries are DCI-P3's and
+/// whose white is D65, from Apple's definition of the colour space.
+pub(crate) const XYZ_TO_LINEAR_DISPLAY_P3: [[f32; 3]; 3] = [
+    [2.493_497, -0.931_383_6, -0.402_710_8],
+    [-0.829_489, 1.762_664_1, 0.023_624_7],
+    [0.035_845_8, -0.076_172_4, 0.956_884_5],
+];
+
+pub(crate) const LINEAR_DISPLAY_P3_TO_XYZ: [[f32; 3]; 3] = [
+    [0.486_570_9, 0.265_667_7, 0.198_217_3],
+    [0.228_974_6, 0.691_738_5, 0.079_286_9],
+    [0.0, 0.045_113_4, 1.043_944_4],
+];
+
+pub(crate) const D65_WHITE: [f32; 3] = [0.95047, 1.0, 1.08883];
+pub(crate) const D50_WHITE: [f32; 3] = [0.96422, 1.0, 0.82521];
 
 /// The Bradford chromatic adaptation from a white point (XYZ, Y = 1) to
 /// D65, the white of sRGB. Camera white balance does much the same.

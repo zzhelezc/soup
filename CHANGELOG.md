@@ -19,6 +19,37 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+A viewer that shows prints as they would look on paper.
+
+### Added
+
+- **`soup view`** shows prints in a window, matched to the screen. Paper
+  white sits at the luminance real paper has under the print's light, on a
+  grey mat, and the CAM16 colour appearance model carries each colour from
+  the print's room to the screen's. It reads the screen's name and profile,
+  and the luminance of an XDR screen's white; `--display-white`, `--room`
+  and `--lux` say what it can't detect. The README's "Viewing" section
+  explains it.
+- **`soup develop --view`** opens the prints in the viewer once they are
+  developed.
+- **`--colour p3|srgb`** chooses the colour space of a paper print.
+  `--colour srgb` saves prints as 0.2.0 did, for software that ignores
+  colour profiles.
+- **Prints record how they were made** in XMP metadata: the stock, `paper`
+  or `scanner`, and for paper prints the light they are meant to be seen
+  in.
+
+### Changed
+
+- **Paper prints are Display P3**, so the paper's deepest cyans and greens
+  are no longer clipped. Every file soup saves now carries its colour
+  profile; until now they had none and were taken to be sRGB.
+  `--colour srgb` keeps the old colour space. ream 0.17.0
+  and older read the P3 numbers as sRGB, so prints look slightly duller
+  there; later versions convert them.
+
 ## [0.2.0] - 2026-12-17
 
 The optical print: colour negatives printed onto colour paper, wavelength by
@@ -63,5 +94,6 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.3.0]: #030---2026-12-18
 [0.2.0]: #020---2026-12-17
 [0.1.0]: #010---2026-12-17

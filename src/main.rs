@@ -1,3 +1,4 @@
+mod appearance;
 mod calibrate;
 mod calibrated;
 mod datasheets;
@@ -5,17 +6,19 @@ mod decode;
 mod develop;
 mod film;
 mod gpu;
+mod image_file;
 mod microscope;
 mod optics;
 mod print;
 mod protobuf;
 mod spectral;
 mod stock;
+mod view;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use crate::develop::{Developed, Report, Settings};
@@ -48,8 +51,24 @@ enum Command {
         /// inverted in other software like a camera scan of real film.
         #[arg(long)]
         negative: bool,
+        /// Open the prints in `soup view` once they are developed, with
+        /// the viewing options below.
+        #[arg(long)]
+        view: bool,
         #[command(flatten)]
         film: FilmArgs,
+        #[command(flatten)]
+        viewing: view::Options,
+    },
+    /// Show prints as they would look on paper, matched to this screen.
+    /// Images soup didn't print on paper are shown as their colour profile
+    /// says.
+    View {
+        /// Images to show; ← and → step through them in the window.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[command(flatten)]
+        options: view::Options,
     },
     /// Magnify a small piece of the developed negative to show its grain.
     Microscope {
@@ -119,6 +138,10 @@ struct FilmArgs {
     /// or inverted by a lab scanner.
     #[arg(long = "print", value_enum, default_value_t = develop::Printing::Paper)]
     printing: develop::Printing,
+    /// Colour space of a print on paper. Scans and the negative are always
+    /// sRGB.
+    #[arg(long, value_enum, default_value_t = image_file::ColourSpace::DisplayP3)]
+    colour: image_file::ColourSpace,
     /// Stops of exposure added when printing.
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     print_exposure: f32,
@@ -141,11 +164,17 @@ fn main() -> Result<()> {
             inputs,
             output,
             negative,
+            view,
             film,
+            viewing,
         } => {
             let negative = if negative { Negative::Save } else { Negative::Skip };
-            develop_roll(&inputs, output.as_deref(), negative, &film)?
+            let prints = develop_roll(&inputs, output.as_deref(), negative, &film)?;
+            if view {
+                view::run(prints, viewing)?;
+            }
         }
+        Command::View { files, options } => view::run(files, options)?,
         Command::Microscope {
             input,
             output,
@@ -170,7 +199,14 @@ fn main() -> Result<()> {
             let output = output.unwrap_or_else(|| {
                 input.with_file_name(default_name(&input, &format!("{}-grain", stock.name), "png"))
             });
-            write_image(&output, picture.width, picture.height, &picture.pixels)?;
+            image_file::write(
+                &output,
+                picture.width,
+                picture.height,
+                &picture.pixels,
+                image_file::ColourSpace::Srgb,
+                None,
+            )?;
             println!("{}", output.display());
         }
         Command::Stocks => {
@@ -205,7 +241,7 @@ fn develop_roll(
     output: Option<&Path>,
     negative: Negative,
     film: &FilmArgs,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let several = inputs.len() > 1;
     if let Some(output) = output
         && several
@@ -221,6 +257,7 @@ fn develop_roll(
     let mut models = optics::Models::new(film.optics);
     let first_seed = film.seed.unwrap_or_else(random_seed);
 
+    let mut prints = Vec::new();
     let mut failed = 0;
     for (index, input) in inputs.iter().enumerate() {
         // Consecutive seeds give unrelated crystals, because every stream
@@ -233,11 +270,27 @@ fn develop_roll(
         };
         let result = develop_file(&gpu, &mut models, input, stock, film, seed, negative).and_then(|frame| {
             let started = Instant::now();
-            write_image(&path, frame.width, frame.height, &frame.image)?;
+            let illuminance = match frame.printed {
+                develop::Printing::Paper => Some(appearance::PRINT_ILLUMINANCE),
+                develop::Printing::Scanner => None,
+            };
+            let notes = image_file::Notes {
+                stock: stock.name.to_owned(),
+                printed: frame.printed,
+                illuminance,
+            };
+            image_file::write(&path, frame.width, frame.height, &frame.image, frame.colour, Some(&notes))?;
             let mut saved = vec![path.clone()];
             if let Some(pixels) = &frame.negative {
                 let negative_path = negative_path(&path);
-                write_image(&negative_path, frame.width, frame.height, pixels)?;
+                image_file::write(
+                    &negative_path,
+                    frame.width,
+                    frame.height,
+                    pixels,
+                    image_file::ColourSpace::Srgb,
+                    None,
+                )?;
                 saved.push(negative_path);
             }
             eprintln!("  save        {:>7.2} s", started.elapsed().as_secs_f32());
@@ -245,9 +298,11 @@ fn develop_roll(
         });
         match result {
             Ok(saved) => {
-                for path in saved {
+                for path in &saved {
                     println!("{}", path.display());
                 }
+                // The print comes first, before any negative.
+                prints.push(saved[0].clone());
             }
             Err(error) => {
                 eprintln!("error: {} was not developed: {error:#}", input.display());
@@ -258,7 +313,7 @@ fn develop_roll(
     if failed > 0 {
         bail!("{failed} of {} frames were not developed", inputs.len());
     }
-    Ok(())
+    Ok(prints)
 }
 
 fn develop_file(
@@ -291,6 +346,7 @@ fn develop_file(
         print_contrast: film.print_contrast,
         auto_print: !film.no_auto_print,
         printing: film.printing,
+        paper_colour: film.colour,
         negative: negative == Negative::Save,
     };
     let frame = develop::develop(gpu, models, &scene, &settings)?;
@@ -385,51 +441,6 @@ fn default_name(input: &Path, suffix: &str, extension: &str) -> String {
         .map(|stem| stem.to_string_lossy())
         .unwrap_or_default();
     format!("{stem}-{suffix}.{extension}")
-}
-
-/// Saves sRGB-encoded RGBA floats as 8-bit JPEG or 16-bit PNG or TIFF.
-fn write_image(path: &Path, width: usize, height: usize, pixels: &[f32]) -> Result<()> {
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let (width, height) = (width as u32, height as u32);
-    let quantise = |value: f32, maximum: f32| (value.clamp(0.0, 1.0) * maximum).round();
-
-    match extension.as_str() {
-        "jpg" | "jpeg" => {
-            let bytes: Vec<u8> = pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&[red, green, blue, _alpha]| [red, green, blue])
-                .map(|value| quantise(value, 255.0) as u8)
-                .collect();
-            let file = std::fs::File::create(path)
-                .with_context(|| format!("could not create {}", path.display()))?;
-            let mut encoder =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 94);
-            encoder
-                .encode(&bytes, width, height, image::ExtendedColorType::Rgb8)
-                .with_context(|| format!("could not write {}", path.display()))?;
-        }
-        "png" | "tif" | "tiff" => {
-            let values: Vec<u16> = pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&[red, green, blue, _alpha]| [red, green, blue])
-                .map(|value| quantise(value, 65535.0) as u16)
-                .collect();
-            let buffer = image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(width, height, values)
-                .context("the image buffer does not match its size")?;
-            buffer
-                .save(path)
-                .with_context(|| format!("could not write {}", path.display()))?;
-        }
-        _ => bail!("can't save {}: use .jpg, .png or .tif", path.display()),
-    }
-    Ok(())
 }
 
 fn find_stock(name: &str) -> Result<&'static stock::Stock> {
