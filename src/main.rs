@@ -211,11 +211,12 @@ struct FilmArgs {
     /// For a clip: how much the frames weave, as the film moves in the
     /// camera, printer and projector gates. 1 is a well-kept camera and
     /// projector, about 12 µm on the film; 0 holds the frames still.
-    /// Defaults to 1.
+    /// Defaults to 1. Photos ignore it.
     #[arg(long)]
     weave: Option<f32>,
     /// For a clip: how much each frame's exposure flickers. 1 is a
     /// well-kept camera, about 0.03 stops; 0 turns it off. Defaults to 1.
+    /// Photos ignore it.
     #[arg(long)]
     flicker: Option<f32>,
     /// Where the halation and inhibition networks run.
@@ -247,9 +248,15 @@ impl FilmArgs {
         negative: Negative,
         medium: Medium,
     ) -> Settings {
-        let (frame, printing, unsteadiness) = match medium {
-            Medium::Photo => (36.0, develop::Printing::Paper, 0.0),
-            Medium::Video => (video::SUPER_35_MM, develop::Printing::Film, 1.0),
+        let (frame, printing) = match medium {
+            Medium::Photo => (36.0, develop::Printing::Paper),
+            Medium::Video => (video::SUPER_35_MM, develop::Printing::Film),
+        };
+        // A photo is one frame, held still and exposed once, so it neither
+        // weaves nor flickers, whatever was asked.
+        let (weave, flicker) = match medium {
+            Medium::Photo => (0.0, 0.0),
+            Medium::Video => (self.weave.unwrap_or(1.0), self.flicker.unwrap_or(1.0)),
         };
         Settings {
             stock,
@@ -266,8 +273,8 @@ impl FilmArgs {
             printing: self.printing.unwrap_or(printing),
             paper_colour: self.colour,
             negative: negative == Negative::Save,
-            weave: self.weave.unwrap_or(unsteadiness),
-            flicker: self.flicker.unwrap_or(unsteadiness),
+            weave,
+            flicker,
         }
     }
 }

@@ -19,6 +19,11 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Fixed
+
+- Photos ignore `--weave` and `--flicker`. Given them, `soup edit` moved and
+  brightened a photo's preview, though the saved print was neither.
+
 ## [0.7.1] - 2026-12-18
 
 ### Changed
