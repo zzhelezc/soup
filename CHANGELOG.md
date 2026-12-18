@@ -19,6 +19,8 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
 ### Added
 
 - `soup curve --plot` draws a stock's characteristic curves as a chart in
@@ -208,6 +210,7 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.8.0]: #080---2026-12-18
 [0.7.2]: #072---2026-12-18
 [0.7.1]: #071---2026-12-18
 [0.7.0]: #070---2026-12-18
