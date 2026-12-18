@@ -19,6 +19,8 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
 ### Added
 
 - `--log flog` reads Fujifilm F-Log, the log of the X-T2, X-T3 and X-T4
@@ -184,6 +186,7 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.7.0]: #070---2026-12-18
 [0.6.0]: #060---2026-12-18
 [0.5.0]: #050---2026-12-18
 [0.4.0]: #040---2026-12-18
