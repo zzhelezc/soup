@@ -24,6 +24,19 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 - `soup edit` can show the negative instead of the print.
 - `soup edit` can compare two edits side by side, each with its own name
   and settings. Clicking a picture shows its settings in the panel.
+- soup develops video. `soup develop clip.mov` develops every frame on
+  fresh crystals, prints them all at the exposure metered on one frame
+  (`--meter-at`), and saves a ProRes 422 HQ movie in Rec.709 with the
+  clip's sound copied across.
+- `--log` reads log footage: Apple Log and Apple Log 2 (found in the file),
+  Sony S-Log3, Panasonic V-Log, ARRI LogC3 and LogC4, Canon Log 3,
+  Fujifilm F-Log2 and Nikon N-Log, each with its camera's gamut. Rec.709
+  and HLG clips work as they are tagged.
+- `soup edit clip.mov` shows a timeline to pick the frame to set the look
+  on, and **Render** develops the whole clip in the background, with its
+  progress, the time left and **Stop**.
+- The **Format** menu and `--frame` know Super 8 (5.79 mm), Super 16
+  (12.52 mm) and Super 35 (24.89 mm). Clips default to Super 35.
 
 ### Changed
 

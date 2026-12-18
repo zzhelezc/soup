@@ -2,6 +2,11 @@
 //! hand. The print updates as the settings change; Save develops it at full
 //! size and keeps a copy beside the photo, and Export saves it anywhere.
 //!
+//! A clip opens with a timeline under the picture, to set the look on any
+//! frame. Render develops every frame on a thread of its own (see
+//! `render`), printed at the exposure the lab meters for the frame on
+//! screen.
+//!
 //! The preview is developed from the photo scaled down to 1600 pixels on its
 //! longer side, on a thread of its own (see `worker`), so the window keeps
 //! responding. The film is the same size, so each preview pixel covers more
@@ -11,6 +16,8 @@
 
 mod pair;
 mod panel;
+mod render;
+mod timeline;
 mod worker;
 
 use std::cell::RefCell;
@@ -34,12 +41,16 @@ use objc2_foundation::{
     NSURL,
 };
 
+use crate::Medium;
 use crate::decode::White;
 use crate::develop::Settings;
 use crate::optics;
+use crate::video::{self, Log, Rendered};
 use crate::view::{self, MARGIN, Mount, STATUS_HEIGHT, ScreenInfo};
 use pair::Pair;
 use panel::{Controls, PANEL_WIDTH};
+use render::{Rendering, Update};
+use timeline::{TIMELINE_HEIGHT, Timeline};
 use worker::{Edit, Finished, Look, Picture, Preview, Save, ScreenLight, Showing, Worker};
 
 /// The smallest the window's content may be, in points.
@@ -88,6 +99,8 @@ pub struct Saving {
 pub(crate) struct Choices {
     settings: Settings,
     white: White,
+    /// How a clip encodes the scene.
+    log: Log,
     optics: optics::Target,
     saving: Saving,
     viewing: view::Options,
@@ -109,15 +122,28 @@ impl Choices {
     /// The choices `soup edit` starts with when given no options.
     fn defaults() -> Result<Choices> {
         let options = Options::try_parse_from(["soup"])?;
-        Choices::new(&options.film, options.saving, options.viewing)
+        Choices::new(
+            &options.film,
+            options.saving,
+            options.viewing,
+            Log::Auto,
+            Medium::Photo,
+        )
     }
 
-    pub(crate) fn new(film: &crate::FilmArgs, saving: Saving, viewing: view::Options) -> Result<Choices> {
+    pub(crate) fn new(
+        film: &crate::FilmArgs,
+        saving: Saving,
+        viewing: view::Options,
+        log: Log,
+        medium: Medium,
+    ) -> Result<Choices> {
         let stock = crate::find_stock(&film.stock)?;
         let seed = film.seed.unwrap_or_else(crate::random_seed);
         Ok(Choices {
-            settings: film.settings(stock, seed, crate::Negative::Skip),
+            settings: film.settings(stock, seed, crate::Negative::Skip, medium),
             white: film.white,
+            log,
             optics: film.optics,
             saving,
             viewing,
@@ -216,6 +242,7 @@ fn open(
         .with_context(|| format!("{} is not a usable path", save_beside.display()))?;
     let (worker, opened) = Worker::start(
         photo.clone(),
+        choices.log,
         choices.white,
         choices.settings.stock.balance_kelvin,
         choices.optics,
@@ -230,20 +257,36 @@ fn open(
     window.setTitle(&NSString::from_str(&format!("{title} · soup")));
     let content = window.contentView().context("the window has no content view")?;
     let bounds = content.bounds();
+    let width = bounds.size.width - 2.0 * MARGIN - PANEL_WIDTH;
+    // A clip's timeline goes between the picture and the status line.
+    let below = match opened.clip {
+        Some(_) => STATUS_HEIGHT + TIMELINE_HEIGHT,
+        None => STATUS_HEIGHT,
+    };
     let pictures = CGRect {
-        origin: CGPoint {
-            x: MARGIN,
-            y: STATUS_HEIGHT,
-        },
+        origin: CGPoint { x: MARGIN, y: below },
         size: CGSize {
-            width: bounds.size.width - 2.0 * MARGIN - PANEL_WIDTH,
-            height: bounds.size.height - MARGIN - STATUS_HEIGHT,
+            width,
+            height: bounds.size.height - MARGIN - below,
         },
     };
     let mount = Mount::new(mtm, &content, pictures)?;
-    let status = view::status_line(mtm, &content, bounds.size.width - 2.0 * MARGIN - PANEL_WIDTH);
+    let status = view::status_line(mtm, &content, width);
 
     let target = Target::new(mtm);
+    let timeline = opened.clip.as_ref().map(|clip| {
+        let strip = CGRect {
+            origin: CGPoint {
+                x: MARGIN,
+                y: STATUS_HEIGHT,
+            },
+            size: CGSize {
+                width,
+                height: TIMELINE_HEIGHT,
+            },
+        };
+        Timeline::new(mtm, &content, strip, &target, clip.frames, clip.frame_rate)
+    });
     let defaults = Choices::defaults()?.settings;
     let showing = Showing {
         picture: Picture::Print,
@@ -251,7 +294,11 @@ fn open(
         border: true,
         photo_beside: false,
     };
-    let controls = Controls::build(mtm, &content, &target, &choices, showing, &defaults)?;
+    let medium = match opened.clip {
+        Some(_) => Medium::Video,
+        None => Medium::Photo,
+    };
+    let controls = Controls::build(mtm, &content, &target, &choices, showing, &defaults, medium)?;
     controls.show_editing(None);
     // Shown in compare mode, over the mount.
     let pair = Pair::new(mtm, &content, pictures, &target)?;
@@ -276,6 +323,7 @@ fn open(
         white: choices.white,
     };
     let editor = Editor {
+        photo,
         save_beside,
         choices,
         showing,
@@ -286,6 +334,9 @@ fn open(
         selected: 0,
         versions: 1,
         raw: opened.raw,
+        timeline,
+        footage: opened.clip.map(|clip| clip.footage),
+        rendering: None,
         asked: 0,
         shown: 0,
         asked_for: String::new(),
@@ -404,6 +455,11 @@ define_class!(
         fn export(&self, _sender: Option<&AnyObject>) {
             self.with_editor(Editor::export);
         }
+
+        #[unsafe(method(stopRendering:))]
+        fn stop_rendering(&self, _sender: Option<&AnyObject>) {
+            self.with_editor(Editor::stop_rendering);
+        }
     }
 );
 
@@ -427,6 +483,8 @@ impl Target {
 }
 
 struct Editor {
+    /// The photo or clip being developed.
+    photo: PathBuf,
     /// Copies are saved beside this file, named after it.
     save_beside: PathBuf,
     /// The choices as the controls have them, which are the selected
@@ -442,6 +500,12 @@ struct Editor {
     /// Whether the photo is a RAW file, which decides if its white balance
     /// can change.
     raw: bool,
+    /// For a clip, the timeline under the picture.
+    timeline: Option<Timeline>,
+    /// For a clip, how it encodes the scene, as the status line names it.
+    footage: Option<String>,
+    /// The render in progress, if there is one.
+    rendering: Option<Rendering>,
     /// The number of the newest preview asked for, and of the newest shown.
     asked: u64,
     shown: u64,
@@ -479,6 +543,9 @@ impl Editor {
     /// mode, and asks for a preview if anything that shows has changed.
     fn changed(&mut self) {
         self.controls.read(&mut self.choices, &mut self.showing);
+        if let Some(timeline) = &self.timeline {
+            timeline.show_time();
+        }
         self.store();
         match (self.controls.comparing(), self.edits.len()) {
             (true, 1) => self.start_comparing(),
@@ -561,13 +628,20 @@ impl Editor {
         self.ask_for_preview();
     }
 
+    /// The time of the clip's frame on screen, in seconds, or 0 for a
+    /// photo.
+    fn at(&self) -> f64 {
+        self.timeline.as_ref().map_or(0.0, Timeline::at)
+    }
+
     fn ask_for_preview(&mut self) {
         let versions: Vec<u64> = self.edits.iter().map(|named| named.edit.version).collect();
         let wanted = format!(
-            "{versions:?} {} {:?} {}",
+            "{versions:?} {} {:?} {} {}",
             self.selected,
             self.showing,
             self.window.screen().is_some(),
+            self.at(),
         );
         if wanted == self.asked_for {
             return;
@@ -586,6 +660,7 @@ impl Editor {
             number: self.asked,
             edits: self.edits.iter().map(|named| named.edit.clone()).collect(),
             selected: self.selected,
+            at: self.at(),
             look: Look {
                 showing: self.showing,
                 screen,
@@ -621,7 +696,61 @@ impl Editor {
                 }
             }
         }
-        self.controls.set_busy(self.shown < self.asked || self.saving > 0);
+        self.collect_render();
+        self.controls
+            .set_busy(self.shown < self.asked || self.saving > 0 || self.rendering.is_some());
+    }
+
+    /// Says how far the render has got, and what became of it once it
+    /// ends.
+    fn collect_render(&mut self) {
+        let Some(rendering) = &self.rendering else {
+            return;
+        };
+        let name = rendering
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut ended = None;
+        while let Some(update) = rendering.update() {
+            match update {
+                Update::Metered { print_correction_stops } => self.set_status(&format!(
+                    "Rendering {name}: the lab metered this frame and prints every frame {print_correction_stops:+.1} stops"
+                )),
+                Update::Progress(progress) => self.set_status(&format!(
+                    "Rendering {name}: frame {} of {}, {} left",
+                    progress.done,
+                    progress.frames,
+                    video::minutes(progress.remaining()),
+                )),
+                Update::Ended(result) => ended = Some(result),
+            }
+        }
+        let Some(result) = ended else {
+            return;
+        };
+        match result {
+            Ok(Rendered::Finished) => {
+                println!("{}", rendering.path.display());
+                self.set_status(&format!("Rendered {name}"));
+            }
+            Ok(Rendered::Stopped) => self.set_status(&format!("Stopped rendering {name}; nothing was saved")),
+            Err(error) => {
+                eprintln!("error: {name} was not rendered: {error:#}");
+                self.set_status(&format!("{name} was not rendered: {error:#}"));
+            }
+        }
+        self.rendering = None;
+        self.controls.set_rendering(false);
+    }
+
+    fn stop_rendering(&mut self) {
+        if let Some(rendering) = &self.rendering {
+            rendering.stop();
+            self.set_status("Stopping after this frame…");
+        }
     }
 
     /// Shows a finished preview: one picture on the mount, or two edits
@@ -640,7 +769,13 @@ impl Editor {
                 format!("“{}” · {}", self.edits[self.selected].name, shown.status)
             }
         };
-        if self.saving == 0 {
+        let status = match &self.footage {
+            Some(footage) => format!("{status} · {footage}"),
+            None => status,
+        };
+        // While saving or rendering, the status line says how that is
+        // going instead.
+        if self.saving == 0 && self.rendering.is_none() {
             self.set_status(&status);
         }
     }
@@ -692,7 +827,10 @@ impl Editor {
         }
         // The chosen format first, so it is the extension added to a name
         // typed without one.
-        let mut types = vec![self.extension(), "jpg", "jpeg", "tif", "tiff", "png"];
+        let mut types = match self.timeline {
+            Some(_) => vec!["mov"],
+            None => vec![self.extension(), "jpg", "jpeg", "tif", "tiff", "png"],
+        };
         types.dedup();
         let types: Vec<_> = types.into_iter().map(NSString::from_str).collect();
         #[allow(deprecated)]
@@ -707,13 +845,18 @@ impl Editor {
     }
 
     /// Asks the worker to develop the photo at full size and save the print
-    /// at `path`, with the negative beside it if asked.
+    /// at `path`, with the negative beside it if asked. A clip is rendered
+    /// instead.
     fn save_as(&mut self, path: PathBuf) {
         let name = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        if self.timeline.is_some() {
+            self.render(path, &name);
+            return;
+        }
         let mut settings = self.choices.settings.clone();
         settings.negative = self.choices.saving.negative;
         self.worker.save(Save {
@@ -726,8 +869,39 @@ impl Editor {
         self.set_status(&format!("Developing {name} at full size…"));
     }
 
+    /// Starts rendering the clip at `path`, called `name`, with the
+    /// selected edit.
+    fn render(&mut self, path: PathBuf, name: &str) {
+        if self.rendering.is_some() {
+            self.set_status("A render is already running; stop it to start another");
+            return;
+        }
+        let job = render::Job {
+            clip: self.photo.clone(),
+            log: self.choices.log,
+            optics: self.choices.optics,
+            settings: self.choices.settings.clone(),
+            meter_at: self.at(),
+            path,
+        };
+        match Rendering::start(job) {
+            Ok(rendering) => {
+                self.rendering = Some(rendering);
+                self.controls.set_rendering(true);
+                self.controls.set_busy(true);
+                self.set_status(&format!("Rendering {name}: metering this frame…"));
+            }
+            Err(error) => self.set_status(&format!("{name} was not rendered: {error:#}")),
+        }
+    }
+
+    /// The extension of saved copies: the file format chosen, or for a
+    /// clip, QuickTime.
     fn extension(&self) -> &'static str {
-        self.choices.saving.format.extension()
+        match self.timeline {
+            Some(_) => "mov",
+            None => self.choices.saving.format.extension(),
+        }
     }
 
     fn set_status(&self, text: &str) {

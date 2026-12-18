@@ -20,10 +20,12 @@ use objc2_foundation::NSString;
 
 use super::worker::{Picture, Showing};
 use super::{Choices, Format, Target};
+use crate::Medium;
 use crate::decode::White;
 use crate::develop::{Printing, Settings};
 use crate::image_file::ColourSpace;
 use crate::stock::{self, Kind};
+use crate::video;
 use crate::view;
 
 pub(super) const PANEL_WIDTH: f64 = 320.0;
@@ -43,8 +45,11 @@ const BAR_GREY: f32 = 0.008;
 const LINE_GREY: f32 = 0.04;
 
 /// Film formats by the long side of the frame in millimetres, which is what
-/// `--frame` takes.
-const FRAMES: [(&str, f32); 6] = [
+/// `--frame` takes: motion picture film, then still film.
+const FRAMES: [(&str, f32); 9] = [
+    ("Super 8 (5.79 mm)", 5.79),
+    ("Super 16 (12.52 mm)", 12.52),
+    ("Super 35 (24.89 mm)", video::SUPER_35_MM),
     ("Half frame (24 mm)", 24.0),
     ("35mm (36 mm)", 36.0),
     ("6×4.5 or 6×6 (56 mm)", 56.0),
@@ -85,11 +90,15 @@ pub(super) struct Controls {
     clip_boost: Slider,
     /// Spins while the worker is developing.
     spinner: Retained<NSProgressIndicator>,
+    /// Saves a copy of a photo, or renders a clip, or stops the render.
+    save: Retained<NSButton>,
+    medium: Medium,
 }
 
 impl Controls {
     /// Builds the panel down the right of `content`, set to `choices` and
-    /// `showing`, with sliders that reset to `defaults`.
+    /// `showing`, with sliders that reset to `defaults`, for a photo or a
+    /// clip.
     pub(super) fn build(
         mtm: MainThreadMarker,
         content: &NSView,
@@ -97,6 +106,7 @@ impl Controls {
         choices: &Choices,
         showing: Showing,
         defaults: &Settings,
+        medium: Medium,
     ) -> Result<Controls> {
         let bounds = content.bounds();
         let panel = plain_view(
@@ -149,8 +159,7 @@ impl Controls {
             .position(|stock| stock.name == settings.stock.name);
         let stock = layout.popup("Stock", &stocks, selected.unwrap_or(0));
         let frames: Vec<String> = FRAMES.iter().map(|(title, _)| title.to_string()).collect();
-        let frame_index = FRAMES.iter().position(|(_, mm)| *mm == settings.frame_long_mm);
-        let frame = layout.popup("Format", &frames, frame_index.unwrap_or(1));
+        let frame = layout.popup("Format", &frames, frame_index(settings.frame_long_mm));
 
         layout.section("Exposure and development");
         let exposure = layout.slider(
@@ -195,7 +204,11 @@ impl Controls {
             settings.print_contrast,
             defaults.print_contrast,
         );
-        let auto_print = layout.checkbox("The lab meters each frame", settings.auto_print);
+        let metering = match medium {
+            Medium::Photo => "The lab meters each frame",
+            Medium::Video => "The lab meters the frame on screen",
+        };
+        let auto_print = layout.checkbox(metering, settings.auto_print);
         let colour_index = usize::from(settings.paper_colour == ColourSpace::Srgb);
         let colour = layout.popup(
             "Colour space",
@@ -241,7 +254,7 @@ impl Controls {
         scroll.setDocumentView(Some(&document));
         panel.addSubview(&scroll);
 
-        let spinner = bar(mtm, &panel, target)?;
+        let (spinner, save) = bar(mtm, &panel, target)?;
         let controls = Controls {
             stock,
             frame,
@@ -263,7 +276,10 @@ impl Controls {
             negative,
             clip_boost,
             spinner,
+            save,
+            medium,
         };
+        controls.set_rendering(false);
         // Fill in the sliders' values.
         for slider in controls.sliders() {
             slider.read();
@@ -330,8 +346,8 @@ impl Controls {
             .iter()
             .position(|stock| stock.name == settings.stock.name);
         self.stock.selectItemAtIndex(stock.unwrap_or(0) as isize);
-        let frame = FRAMES.iter().position(|(_, mm)| *mm == settings.frame_long_mm);
-        self.frame.selectItemAtIndex(frame.unwrap_or(1) as isize);
+        self.frame
+            .selectItemAtIndex(frame_index(settings.frame_long_mm) as isize);
         self.exposure.set(settings.exposure_stops as f64);
         self.push.set(settings.push_stops as f64);
         self.white
@@ -369,13 +385,36 @@ impl Controls {
         let colour_negative = settings.stock.kind == Kind::ColourNegative;
         let paper = colour_negative && settings.printing == Printing::Paper;
         let print = showing.picture == Picture::Print;
+        // A clip is always saved as Rec.709 ProRes, without its negative.
+        let photo = self.medium == Medium::Photo;
         self.printing.setEnabled(colour_negative);
-        self.colour.setEnabled(paper);
+        self.colour.setEnabled(paper && photo);
+        self.format.setEnabled(photo);
+        self.negative.setEnabled(photo);
         self.on_paper.setEnabled(paper && print);
         self.border.setEnabled(paper && print && showing.on_paper);
         self.white.setEnabled(raw);
         // Two edits fill the window without it.
         self.photo_beside.setEnabled(!self.comparing());
+    }
+
+    /// Makes the save button stop a render while one runs. For a photo,
+    /// it always saves a copy.
+    pub(super) fn set_rendering(&self, rendering: bool) {
+        let (title, action, tip) = match (self.medium, rendering) {
+            (Medium::Photo, _) => ("Save copy", sel!(save:), "Saves the print beside the photo (⌘S)"),
+            (Medium::Video, false) => (
+                "Render",
+                sel!(save:),
+                "Develops every frame and saves the clip beside this one (⌘S)",
+            ),
+            (Medium::Video, true) => ("Stop", sel!(stopRendering:), "Stops the render; nothing is saved"),
+        };
+        self.save.setTitle(&NSString::from_str(title));
+        self.save.setToolTip(Some(&NSString::from_str(tip)));
+        // SAFETY: the target, set when the button was made, has the
+        // action's method.
+        unsafe { self.save.setAction(Some(action)) };
     }
 
     pub(super) fn set_busy(&self, busy: bool) {
@@ -391,8 +430,12 @@ impl Controls {
 }
 
 /// Builds the bar of buttons along the bottom of `panel`. Returns its
-/// spinner.
-fn bar(mtm: MainThreadMarker, panel: &NSView, target: &Target) -> Result<Retained<NSProgressIndicator>> {
+/// spinner and its save button.
+fn bar(
+    mtm: MainThreadMarker,
+    panel: &NSView,
+    target: &Target,
+) -> Result<(Retained<NSProgressIndicator>, Retained<NSButton>)> {
     let bar = plain_view(mtm, rect(0.0, 0.0, PANEL_WIDTH, BAR_HEIGHT), BAR_GREY)?;
     bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxYMargin);
     panel.addSubview(&bar);
@@ -431,6 +474,7 @@ fn bar(mtm: MainThreadMarker, panel: &NSView, target: &Target) -> Result<Retaine
     let gap = 6.0;
     let width = (PANEL_WIDTH - INSET - left - gap * (buttons.len() - 1) as f64) / buttons.len() as f64;
     let height = 28.0;
+    let mut save = None;
     for (index, (title, action, tip)) in buttons.into_iter().enumerate() {
         let button = button(mtm, target, title, action, tip);
         button.setFrame(rect(
@@ -439,12 +483,21 @@ fn bar(mtm: MainThreadMarker, panel: &NSView, target: &Target) -> Result<Retaine
             width,
             height,
         ));
+        bar.addSubview(&button);
         if action == sel!(save:) {
             button.setBezelColor(Some(&NSColor::controlAccentColor()));
+            save = Some(button);
         }
-        bar.addSubview(&button);
     }
-    Ok(spinner)
+    let save = save.context("the bar has no save button")?;
+    Ok((spinner, save))
+}
+
+/// The index in `FRAMES` of the frame `long_mm` long, or of 35mm if it is
+/// none of them.
+fn frame_index(long_mm: f32) -> usize {
+    let at = |wanted: f32| FRAMES.iter().position(|(_, mm)| (*mm - wanted).abs() < 0.005);
+    at(long_mm).or_else(|| at(36.0)).unwrap_or(0)
 }
 
 /// A push button that sends `action` to `target`, with `tip` as its

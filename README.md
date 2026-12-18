@@ -1,6 +1,7 @@
 # soup
 
-Develops photographs on simulated film, down to the silver halide crystals.
+Develops photographs and video on simulated film, down to the silver halide
+crystals.
 
 soup reads a RAW file and simulates the whole process of a film camera: light
 exposing three colour records of crystals, light bouncing off the film base
@@ -77,6 +78,8 @@ soup develop in.dng --print scanner           # invert like a lab scanner instea
 soup develop in.dng --colour srgb             # save the print in sRGB, not Display P3
 soup develop in.dng --view                    # open the print in the viewer
 soup edit in.dng                              # change settings and watch the print
+soup develop clip.mov                         # develop every frame of a clip
+soup develop a7s.mp4 --log slog3              # Sony S-Log3 footage
 soup view R0011448-portra400.jpg              # see a print as it looks on paper
 soup microscope in.dng --at 0.5,0.3           # magnify the grain
 soup curve --stock gold200 --push 2           # print a characteristic curve
@@ -401,6 +404,77 @@ Among them:
 
 The tests need a Mac with Metal and Core ML.
 
+## Video
+
+soup develops video clips (`.mov`, `.mp4`, `.m4v` and `.mxf`, anything
+macOS can play) frame by frame, and saves the result as a ProRes 422 HQ
+movie beside the clip:
+
+```bash
+soup develop clip.mov                          # writes clip-portra400.mov
+soup develop clip.mov --stock vision3-500t --frame 12.52 --meter-at 4.5
+```
+
+Every frame is developed on its own crystals, so the grain moves as it does
+on a projected film. The lab meters one frame, by default the one in the
+middle of the clip, and prints every frame at that exposure, so the
+brightness doesn't pump from shot to shot as it would if each frame were
+metered. `--meter-at SECONDS` picks the frame, and `--no-auto-print` turns
+metering off, printing every frame at `--print-exposure`.
+
+The film is Super 35 unless `--frame` says otherwise: 24.89 mm on its long
+side, the frame of most cinema cameras. `--frame 12.52` is Super 16 and
+`--frame 5.79` Super 8, each with coarser grain.
+
+### Footage
+
+soup has to know how the camera turned light into pixels. Rec.709 and HLG
+clips say so, and so do Apple Log and Apple Log 2 from an iPhone. Other
+cameras' log footage looks like Rec.709 to macOS, so name its format with
+`--log`:
+
+| `--log` | Curve | Primaries |
+|---|---|---|
+| `auto` (default) | read from the file | read from the file |
+| `none` | Rec.709 or HLG, as tagged | as tagged |
+| `apple-log` | Apple Log | Rec.2020 |
+| `apple-log2` | Apple Log | Apple Wide Gamut |
+| `slog3` | Sony S-Log3 | S-Gamut3.Cine |
+| `slog3-sgamut3` | Sony S-Log3 | S-Gamut3 |
+| `vlog` | Panasonic V-Log | V-Gamut |
+| `logc3` | ARRI LogC3, EI 800 | ARRI Wide Gamut 3 |
+| `logc4` | ARRI LogC4 | ARRI Wide Gamut 4 |
+| `clog3` | Canon Log 3 | Cinema Gamut |
+| `flog2` | Fujifilm F-Log2 | F-Gamut (Rec.2020) |
+| `nlog` | Nikon N-Log | Rec.2020 |
+
+Each curve and gamut is the one the camera's maker publishes. Log footage
+keeps its highlights, so halation comes from the light the camera
+recorded; in Rec.709 and HLG footage, soup looks for clipped highlights as
+it does in photos.
+
+### Output
+
+The film is printed and saved as Rec.709 video, encoded for a BT.1886
+display (gamma 2.4), the standard for HD. `--print paper` prints onto
+paper as for photos; `--print scanner` scans the negative, as a telecine
+would. The movie keeps the clip's frame rate, its timecode start and its
+sound, which is copied across untouched. A phone clip shot upright comes
+out upright.
+
+The movie is written under a hidden name and renamed when it is finished,
+so a render cut short leaves nothing behind.
+
+### Editing a clip
+
+`soup edit clip.mov` opens the clip with a timeline under the picture. Drag
+it to a frame and set the look on that frame; the frame number and the time
+show beside it. **Render** develops every frame as `soup develop` does,
+metering the frame on screen if **The lab meters the frame on screen** is
+ticked. The status line shows the progress and the time left, and **Stop**
+ends the render and deletes the unfinished movie. The window keeps
+responding while it renders.
+
 ## Limits
 
 - **A RAW file has three colour channels, not a spectrum.** Film records and
@@ -439,6 +513,23 @@ The tests need a Mac with Metal and Core ML.
 - **The appearance match is a model.** CAM16 predicts average observers in
   simple scenes, and soup assumes a mid-grey room around both the print and
   the screen.
+- **Video is printed on paper or scanned, not printed on print film.** A
+  cinema print goes onto print film such as Kodak 2383, which soup doesn't
+  model, so even the Vision3 stocks look as they would printed as
+  photographs or scanned.
+- **A video frame has no gate weave, flicker or dust.** Each frame sits in
+  the same place, and the only thing that changes from frame to frame is
+  the grain.
+- **Video is darker in QuickTime than in an editor.** soup tags its movies
+  Rec.709, and QuickTime Player shows Rec.709 slightly lighter than a
+  BT.1886 display would, as it does for every Rec.709 movie. Final Cut Pro,
+  DaVinci Resolve and a TV show it as intended.
+- **Apple Log 2 is only detected on macOS 26.** Older macOS doesn't know its
+  tag, so name it with `--log apple-log2`.
+- **Full-range log footage is a guess.** Log curves are defined on code
+  values, and soup reads them as the file stores them, which is what the
+  makers' video-range files do. Full-range files are rarer and may not be
+  meant the same way.
 - **The full frame blurs dye clouds and scanner optics together**
   (`scan_spread_um`), while the microscope draws each crystal's own dye cloud.
 

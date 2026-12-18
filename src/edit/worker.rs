@@ -2,7 +2,7 @@
 //! window keeps responding while a slider moves.
 //!
 //! The thread owns everything developing needs: the GPU, the Neural Engine's
-//! models and the decoded photo. The window sends it jobs and collects what
+//! models and the decoded photo, or for a clip, the frame on screen. The window sends it jobs and collects what
 //! it finished. Previews that pile up while it works are skipped, all but the
 //! newest; saves are never skipped.
 
@@ -22,6 +22,7 @@ use crate::gpu::Gpu;
 use crate::image_file::{self, ColourSpace};
 use crate::optics::{self, Models};
 use crate::spectral;
+use crate::video::{self, Clip, Log};
 use crate::view::{self, LinearImage, MAT_REFLECTANCE};
 
 /// Longer side of the preview, in pixels.
@@ -38,7 +39,7 @@ const LINEAR_SRGB_TO_LINEAR_P3: [[f32; 3]; 3] = [
     [0.017_083, 0.072_397, 0.910_520],
 ];
 
-/// A thread that develops one photo.
+/// A thread that develops one photo or clip.
 pub(super) struct Worker {
     /// None only while the worker is dropped, which closes it so the thread
     /// ends.
@@ -52,6 +53,17 @@ pub(super) struct Opened {
     /// Width over height.
     pub(super) aspect: f64,
     pub(super) raw: bool,
+    /// What the clip is, if the photo is a clip.
+    pub(super) clip: Option<ClipInfo>,
+}
+
+/// What the window needs to know about a clip.
+pub(super) struct ClipInfo {
+    pub(super) frames: u64,
+    pub(super) frame_rate: f64,
+    /// Its log format, or its curve if it isn't log, as the status line
+    /// names it.
+    pub(super) footage: String,
 }
 
 /// A preview to develop.
@@ -63,6 +75,9 @@ pub(super) struct Preview {
     pub(super) edits: Vec<Edit>,
     /// The index in `edits` of the edit the status line describes.
     pub(super) selected: usize,
+    /// For a clip, the time of the frame to show, in seconds from the
+    /// start.
+    pub(super) at: f64,
     pub(super) look: Look,
 }
 
@@ -72,7 +87,8 @@ pub(super) struct Edit {
     /// Changes whenever the settings or white balance change, so the worker
     /// can tell when it has developed this edit already.
     pub(super) version: u64,
-    /// The develop settings. Previews are always Display P3.
+    /// The develop settings. Previews are always Display P3. Each frame of
+    /// a clip adds its number to the seed, as a render does.
     pub(super) settings: Settings,
     pub(super) white: White,
 }
@@ -154,10 +170,12 @@ pub(super) struct Shown {
 }
 
 impl Worker {
-    /// Starts a thread for the photo at `input`, and waits for it to read
-    /// the photo, so a photo soup can't read is an error here.
+    /// Starts a thread for the photo or clip at `input`, and waits for it
+    /// to read it, so a file soup can't read is an error here. `log` says
+    /// how a clip encodes the scene.
     pub(super) fn start(
         input: PathBuf,
+        log: Log,
         white: White,
         film_kelvin: f32,
         optics: optics::Target,
@@ -168,7 +186,7 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("soup developer".to_owned())
             .spawn(move || {
-                let mut developer = match Developer::open(input, white, film_kelvin, optics) {
+                let mut developer = match Developer::open(input, log, white, film_kelvin, optics) {
                     Ok((developer, opened)) => {
                         let _ = opened_sender.send(Ok(opened));
                         developer
@@ -239,6 +257,8 @@ struct DevelopedFor {
     version: u64,
     /// Whether the negative was developed too.
     negative: bool,
+    /// The number of the clip's frame, or 0 for a photo.
+    frame: u64,
 }
 
 #[derive(PartialEq)]
@@ -252,15 +272,21 @@ struct LutFor {
 impl Developer {
     fn open(
         input: PathBuf,
+        log: Log,
         white: White,
         film_kelvin: f32,
         optics: optics::Target,
     ) -> Result<(Developer, Opened)> {
-        let mut previews = Previews::new(input);
-        let scene = previews.scene(white, film_kelvin)?;
+        let mut previews = Previews::new(input, log)?;
+        let (scene, _) = previews.scene(white, film_kelvin, 0.0)?;
         let opened = Opened {
             aspect: scene.width as f64 / scene.height as f64,
             raw: previews.raw,
+            clip: previews.clip.as_ref().map(|clip| ClipInfo {
+                frames: clip.frames,
+                frame_rate: clip.frame_rate,
+                footage: clip.footage.describe(),
+            }),
         };
         let developer = Developer {
             gpu: Gpu::open()?,
@@ -305,12 +331,14 @@ impl Developer {
         let started = Instant::now();
         let showing = preview.look.showing;
         let negative = showing.picture == Picture::Negative;
+        let frame_number = self.previews.frame_at(preview.at);
         let wanted: Vec<_> = preview
             .edits
             .iter()
             .map(|edit| DevelopedFor {
                 version: edit.version,
                 negative,
+                frame: frame_number,
             })
             .collect();
         // Edits no longer shown are forgotten.
@@ -319,7 +347,7 @@ impl Developer {
         let mut pictures = Vec::new();
         let mut described = None;
         for (index, (edit, made_for)) in preview.edits.iter().zip(wanted).enumerate() {
-            let frame = self.developed(edit, made_for)?;
+            let frame = self.developed(edit, made_for, preview.at)?;
             let (picture, mat, how) = self.render(&frame, &preview.look)?;
             pictures.push(picture);
             if index == preview.selected {
@@ -330,9 +358,9 @@ impl Developer {
 
         if showing.photo_beside && preview.edits.len() == 1 {
             let edit = &preview.edits[0];
-            let scene = self
-                .previews
-                .scene(edit.white, edit.settings.stock.balance_kelvin)?;
+            let (scene, _) =
+                self.previews
+                    .scene(edit.white, edit.settings.stock.balance_kelvin, preview.at)?;
             pictures = vec![side_by_side(&original(&scene), &pictures[0], mat)];
             how = format!("the photo on the left · {how}");
         }
@@ -345,8 +373,12 @@ impl Developer {
             report.print_correction_stops,
             started.elapsed().as_secs_f32(),
         );
-        if !self.previews.raw {
-            status.push_str(" · not a RAW file, so it keeps its own white balance");
+        match &self.previews.clip {
+            Some(clip) => status.push_str(&format!(" · frame {} of {}", frame_number + 1, clip.frames)),
+            None if !self.previews.raw => {
+                status.push_str(" · not a RAW file, so it keeps its own white balance")
+            }
+            None => {}
         }
         Ok(Shown {
             pictures,
@@ -357,15 +389,19 @@ impl Developer {
     }
 
     /// `edit` developed at preview size, in Display P3, with its negative
-    /// if `made_for` asks. It is developed again only when it changes.
-    fn developed(&mut self, edit: &Edit, made_for: DevelopedFor) -> Result<Rc<Developed>> {
+    /// if `made_for` asks; for a clip, the frame at `at` seconds. It is
+    /// developed again only when it changes.
+    fn developed(&mut self, edit: &Edit, made_for: DevelopedFor, at: f64) -> Result<Rc<Developed>> {
         if let Some((_, frame)) = self.developed.iter().find(|(made, _)| *made == made_for) {
             return Ok(frame.clone());
         }
         let mut settings = edit.settings.clone();
         settings.paper_colour = ColourSpace::DisplayP3;
         settings.negative = made_for.negative;
-        let scene = self.previews.scene(edit.white, settings.stock.balance_kelvin)?;
+        let (scene, frame) = self
+            .previews
+            .scene(edit.white, settings.stock.balance_kelvin, at)?;
+        settings.seed = settings.seed.wrapping_add(frame as u32);
         let frame = Rc::new(develop::develop(&self.gpu, &mut self.models, &scene, &settings)?);
         self.developed.push((made_for, frame.clone()));
         Ok(frame)
@@ -512,44 +548,69 @@ fn side_by_side(left: &LinearImage, right: &LinearImage, mat: [f32; 3]) -> Linea
 }
 
 /// The photo decoded at preview size, kept for each white balance it has
-/// been decoded with.
+/// been decoded with, or the clip's frame on screen.
 struct Previews {
     /// The file the photo is read from.
     input: PathBuf,
+    /// The clip, if the file is one.
+    clip: Option<Clip>,
     /// Keyed by the colour temperature of the film's white balance in
-    /// kelvin, or None for the white balance the photo was shot with.
-    scenes: HashMap<Option<u32>, Rc<Scene>>,
+    /// kelvin, or None for the white balance the photo was shot with, and
+    /// by the number of the clip's frame.
+    scenes: HashMap<(Option<u32>, u64), Rc<Scene>>,
     /// Whether the photo is a RAW file, as the first decode found.
     raw: bool,
 }
 
 impl Previews {
-    fn new(input: PathBuf) -> Previews {
-        Previews {
+    fn new(input: PathBuf, log: Log) -> Result<Previews> {
+        let clip = if video::is_video(&input) {
+            Some(Clip::open(&input, log)?)
+        } else {
+            None
+        };
+        Ok(Previews {
+            raw: clip.is_none(),
             input,
+            clip,
             scenes: HashMap::new(),
-            raw: true,
-        }
+        })
     }
 
-    fn scene(&mut self, white: White, film_kelvin: f32) -> Result<Rc<Scene>> {
+    /// The number of the clip's frame at `at` seconds, or 0 for a photo.
+    fn frame_at(&self, at: f64) -> u64 {
+        self.clip.as_ref().map_or(0, |clip| clip.index_at_seconds(at))
+    }
+
+    /// The photo at preview size, or the clip's frame at `at` seconds,
+    /// with the frame's number (0 for a photo).
+    fn scene(&mut self, white: White, film_kelvin: f32, at: f64) -> Result<(Rc<Scene>, u64)> {
+        let frame = self.frame_at(at);
         // Only a RAW file's white balance can still change, so any other
         // file is decoded once.
-        let key = match (self.raw, white) {
+        let white_key = match (self.raw, white) {
             (true, White::Film) => Some(film_kelvin.round() as u32),
             _ => None,
         };
-        if let Some(scene) = self.scenes.get(&key) {
-            return Ok(scene.clone());
+        if let Some(scene) = self.scenes.get(&(white_key, frame)) {
+            return Ok((scene.clone(), frame));
         }
-        let full = decode::load(&self.input, white, film_kelvin)?;
+        let full = match &self.clip {
+            Some(clip) => {
+                // Only the frame on screen is kept: a clip has too many to
+                // keep them all.
+                self.scenes.clear();
+                clip.frame_at(at)?.scene
+            }
+            None => decode::load(&self.input, white, film_kelvin)?,
+        };
         self.raw = full.raw;
         // A file that turns out not to be RAW keeps its own white balance,
         // whichever was asked for.
-        let key = if full.raw { key } else { None };
+        let white_key = if full.raw { white_key } else { None };
         let scene = Rc::new(full.downsampled(PREVIEW_PIXELS));
-        self.scenes.insert(key, scene.clone());
-        Ok(scene)
+        self.scenes.insert((white_key, frame), scene.clone());
+        Ok((scene, frame))
     }
 }
 
@@ -650,6 +711,7 @@ mod tests {
         let settings = test_settings();
         let (worker, opened) = Worker::start(
             photo.clone(),
+            Log::Auto,
             White::Film,
             settings.stock.balance_kelvin,
             optics::Target::Cpu,
@@ -667,6 +729,7 @@ mod tests {
                     white: White::Film,
                 }],
                 selected: 0,
+                at: 0.0,
                 look: test_look(Picture::Print, true),
             });
         }
@@ -700,12 +763,51 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_previews_the_frame_asked_for() {
+        let (folder, clip) = video::tests::test_clip("worker-clip-test", 3);
+        let settings = test_settings();
+        let (worker, opened) = Worker::start(
+            clip,
+            Log::Auto,
+            White::Film,
+            settings.stock.balance_kelvin,
+            optics::Target::Cpu,
+        )
+        .unwrap();
+        let info = opened.clip.expect("a clip opens as one");
+        assert_eq!(info.frames, 3);
+        assert!(!opened.raw);
+
+        worker.preview(Preview {
+            number: 1,
+            edits: vec![Edit {
+                version: 1,
+                settings,
+                white: White::Film,
+            }],
+            selected: 0,
+            at: 2.0 / info.frame_rate,
+            look: test_look(Picture::Print, false),
+        });
+        let Finished::Preview { shown, .. } = worker.finished.recv_timeout(Duration::from_secs(60)).unwrap()
+        else {
+            panic!("a save finished, but none was asked for");
+        };
+        let shown = shown.unwrap();
+        assert!(shown.status.contains("frame 3 of 3"), "{}", shown.status);
+
+        drop(worker);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn two_edits_are_developed_side_by_side() {
         let (width, height) = (96, 64);
         let (folder, photo) = test_photo("compare-test", width, height);
         let settings = test_settings();
         let (worker, _) = Worker::start(
             photo,
+            Log::Auto,
             White::Film,
             settings.stock.balance_kelvin,
             optics::Target::Cpu,
@@ -729,6 +831,7 @@ mod tests {
             number: 1,
             edits,
             selected: 1,
+            at: 0.0,
             look: test_look(Picture::Negative, true),
         });
 

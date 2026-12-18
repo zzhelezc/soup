@@ -14,6 +14,7 @@ mod print;
 mod protobuf;
 mod spectral;
 mod stock;
+mod video;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -35,16 +36,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Develop photographs and save the prints.
+    /// Develop photographs and video clips and save the prints.
     Develop {
-        /// RAW files (DNG, ProRAW, ARW, NEF, CR3 and the rest), or any image
-        /// macOS can open. Several files develop as a roll: one process, the
-        /// networks loaded once, and each frame with its own crystals.
+        /// RAW files (DNG, ProRAW, ARW, NEF, CR3 and the rest), any image
+        /// macOS can open, or video clips (.mov, .mp4, .m4v, .mxf). Several
+        /// files develop as a roll: one process, the networks loaded once,
+        /// and each frame with its own crystals.
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
         /// Where to save the print: a .jpg, .png or .tif file (16-bit for the
-        /// last two), or, for several inputs, a directory. Defaults to each
-        /// input's name with the stock appended, beside the input.
+        /// last two), or a .mov for a clip, or, for several inputs, a
+        /// directory. Defaults to each input's name with the stock appended,
+        /// beside the input.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Also save the negative, as it looks on a light table, as a 16-bit
@@ -53,9 +56,16 @@ enum Command {
         #[arg(long)]
         negative: bool,
         /// Open the prints in `soup view` once they are developed, with
-        /// the viewing options below.
+        /// the viewing options below. Clips aren't opened.
         #[arg(long)]
         view: bool,
+        /// For a clip: the frame the lab meters, in seconds from the start,
+        /// to set the print exposure for the whole clip. Defaults to the
+        /// middle of the clip.
+        #[arg(long, value_name = "SECONDS")]
+        meter_at: Option<f64>,
+        #[command(flatten)]
+        log: LogArgs,
         #[command(flatten)]
         film: FilmArgs,
         #[command(flatten)]
@@ -71,12 +81,14 @@ enum Command {
         #[command(flatten)]
         options: view::Options,
     },
-    /// Open a window to develop one photo with every setting at hand. The
-    /// print changes as the settings do, and Save keeps a full-size copy
-    /// beside the photo, printing its path. The options set where the
-    /// window starts.
+    /// Open a window to develop one photo or clip with every setting at
+    /// hand. The print changes as the settings do, and Save keeps a
+    /// full-size copy beside the photo, printing its path; for a clip,
+    /// Render develops every frame. The options set where the window
+    /// starts.
     Edit {
-        /// The photo: a RAW file, or any image macOS can read.
+        /// The photo: a RAW file or any image macOS can read, or a video
+        /// clip.
         input: PathBuf,
         /// Save copies beside this file, named after it, instead of beside
         /// the photo.
@@ -84,6 +96,8 @@ enum Command {
         save_beside: Option<PathBuf>,
         #[command(flatten)]
         saving: edit::Saving,
+        #[command(flatten)]
+        log: LogArgs,
         #[command(flatten)]
         film: FilmArgs,
         #[command(flatten)]
@@ -145,10 +159,12 @@ struct FilmArgs {
     /// already have one baked in.
     #[arg(long, value_enum, default_value_t = decode::White::Film)]
     white: decode::White,
-    /// Long side of the film frame in millimetres: 36 for 35mm, 56 or more
-    /// for medium format. Bigger frames show finer grain.
-    #[arg(long, default_value_t = 36.0)]
-    frame: f32,
+    /// Long side of the film frame in millimetres: 36 for 35mm stills, 56
+    /// or more for medium format, 24.89 for Super 35 motion picture film,
+    /// 12.52 for Super 16 and 5.79 for Super 8. Bigger frames show finer
+    /// grain. Defaults to 36 for photos and Super 35 for clips.
+    #[arg(long)]
+    frame: Option<f32>,
     /// How many times brighter than the clip level clipped lights are taken
     /// to be. Only affects halation.
     #[arg(long, default_value_t = 4.0)]
@@ -176,14 +192,40 @@ struct FilmArgs {
     optics: optics::Target,
 }
 
+/// How a clip's pixels encode the scene.
+#[derive(Args, Clone, Copy)]
+struct LogArgs {
+    /// The log format a clip was shot in. Apple Log says so in the file;
+    /// other cameras' log footage has to be named here.
+    #[arg(long, value_enum, default_value_t = video::Log::Auto)]
+    log: video::Log,
+}
+
+/// Whether the film is a still camera's or a movie camera's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Medium {
+    Photo,
+    Video,
+}
+
 impl FilmArgs {
-    fn settings(&self, stock: &'static stock::Stock, seed: u32, negative: Negative) -> Settings {
+    fn settings(
+        &self,
+        stock: &'static stock::Stock,
+        seed: u32,
+        negative: Negative,
+        medium: Medium,
+    ) -> Settings {
+        let frame = match medium {
+            Medium::Photo => 36.0,
+            Medium::Video => video::SUPER_35_MM,
+        };
         Settings {
             stock,
             exposure_stops: self.exposure,
             push_stops: self.push,
             seed,
-            frame_long_mm: self.frame,
+            frame_long_mm: self.frame.unwrap_or(frame),
             clip_boost: self.clip_boost,
             print_stops: self.print_exposure,
             print_contrast: self.print_contrast,
@@ -203,11 +245,17 @@ fn main() -> Result<()> {
             output,
             negative,
             view,
+            meter_at,
+            log,
             film,
             viewing,
         } => {
             let negative = if negative { Negative::Save } else { Negative::Skip };
-            let prints = develop_roll(&inputs, output.as_deref(), negative, &film)?;
+            let clips = Clips {
+                log: log.log,
+                meter_at,
+            };
+            let prints = develop_roll(&inputs, output.as_deref(), negative, &film, clips)?;
             if view {
                 view::run(prints, viewing)?;
             }
@@ -217,10 +265,16 @@ fn main() -> Result<()> {
             input,
             save_beside,
             saving,
+            log,
             film,
             viewing,
         } => {
-            let choices = edit::Choices::new(&film, saving, viewing)?;
+            let medium = if video::is_video(&input) {
+                Medium::Video
+            } else {
+                Medium::Photo
+            };
+            let choices = edit::Choices::new(&film, saving, viewing, log.log, medium)?;
             let save_beside = save_beside.unwrap_or_else(|| input.clone());
             edit::run(input, choices, save_beside)?;
         }
@@ -236,6 +290,9 @@ fn main() -> Result<()> {
             let gpu = gpu::Gpu::open()?;
             let mut models = optics::Models::new(film.optics);
             let seed = film.seed.unwrap_or_else(random_seed);
+            if video::is_video(&input) {
+                bail!("the microscope looks at photos; {} is a clip", input.display());
+            }
             let frame = develop_file(&gpu, &mut models, &input, stock, &film, seed, Negative::Skip)?;
             let started = Instant::now();
             let view = microscope::View {
@@ -275,9 +332,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Develops every input in turn, saving each print as it finishes. A frame
-/// that fails is reported and skipped, so one bad file doesn't lose the
-/// rest of the roll.
 /// Whether to render and save the negative as well as the print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Negative {
@@ -285,11 +339,25 @@ enum Negative {
     Skip,
 }
 
+/// How clips among the inputs are developed.
+#[derive(Clone, Copy)]
+struct Clips {
+    log: video::Log,
+    /// Seconds from the start of the frame the lab meters, or None for the
+    /// middle.
+    meter_at: Option<f64>,
+}
+
+/// Develops every input in turn, saving each print as it finishes. A frame
+/// that fails is reported and skipped, so one bad file doesn't lose the
+/// rest of the roll. Returns the paths of the prints of photos, for `soup
+/// view`.
 fn develop_roll(
     inputs: &[PathBuf],
     output: Option<&Path>,
     negative: Negative,
     film: &FilmArgs,
+    clips: Clips,
 ) -> Result<Vec<PathBuf>> {
     let several = inputs.len() > 1;
     if let Some(output) = output
@@ -312,11 +380,29 @@ fn develop_roll(
         // Consecutive seeds give unrelated crystals, because every stream
         // starts by hashing the seed.
         let seed = first_seed.wrapping_add(index as u32);
+        let is_clip = video::is_video(input);
+        let extension = if is_clip { "mov" } else { "jpg" };
         let path = match output {
-            Some(directory) if several => directory.join(default_name(input, stock.name, "jpg")),
+            Some(directory) if several => directory.join(default_name(input, stock.name, extension)),
             Some(file) => file.to_owned(),
-            None => input.with_file_name(default_name(input, stock.name, "jpg")),
+            None => input.with_file_name(default_name(input, stock.name, extension)),
         };
+        if is_clip {
+            if negative == Negative::Save {
+                eprintln!(
+                    "note: {} is a clip, and soup doesn't save a clip's negative",
+                    input.display()
+                );
+            }
+            match develop_clip(&gpu, &mut models, input, &path, stock, film, seed, clips) {
+                Ok(()) => println!("{}", path.display()),
+                Err(error) => {
+                    eprintln!("error: {} was not developed: {error:#}", input.display());
+                    failed += 1;
+                }
+            }
+            continue;
+        }
         let result = develop_file(&gpu, &mut models, input, stock, film, seed, negative).and_then(|frame| {
             let started = Instant::now();
             let saved = image_file::save_print(&path, &frame, stock)?;
@@ -362,7 +448,7 @@ fn develop_file(
         );
     }
 
-    let settings = film.settings(stock, seed, negative);
+    let settings = film.settings(stock, seed, negative, Medium::Photo);
     let frame = develop::develop(gpu, models, &scene, &settings)?;
 
     eprintln!(
@@ -375,6 +461,66 @@ fn develop_file(
     );
     print_report(&frame.report, decoded);
     Ok(frame)
+}
+
+/// Develops every frame of the clip at `input` and saves it at `path`,
+/// printed at the exposure the lab meters for one frame of it.
+#[allow(clippy::too_many_arguments)]
+fn develop_clip(
+    gpu: &gpu::Gpu,
+    models: &mut optics::Models,
+    input: &Path,
+    path: &Path,
+    stock: &'static stock::Stock,
+    film: &FilmArgs,
+    seed: u32,
+    clips: Clips,
+) -> Result<()> {
+    let is_mov = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mov"));
+    if !is_mov {
+        bail!(
+            "a clip is saved as a QuickTime movie, so {} has to end in .mov",
+            path.display()
+        );
+    }
+    let clip = video::Clip::open(input, clips.log)?;
+    let settings = film.settings(stock, seed, Negative::Skip, Medium::Video);
+    eprintln!(
+        "{} on {} ({}x{}, {} frames at {:.3} fps, {}, seed {seed})",
+        input.display(),
+        stock.name,
+        clip.width,
+        clip.height,
+        clip.frames,
+        clip.frame_rate,
+        clip.footage.describe(),
+    );
+    let at = clips.meter_at.unwrap_or(clip.duration() / 2.0);
+    let printing = video::lock_print(gpu, models, &clip, &settings, at)?;
+    if settings.auto_print {
+        eprintln!(
+            "  print       metered at {at:.2} s; every frame printed {:+.1} stops",
+            printing.print_stops - settings.print_stops
+        );
+    }
+    let rendered = video::render(gpu, models, &clip, &printing, path, |progress| {
+        eprint!(
+            "\r  develop     frame {} of {}, {} left   ",
+            progress.done,
+            progress.frames,
+            video::minutes(progress.remaining())
+        );
+        std::ops::ControlFlow::Continue(())
+    })?;
+    eprintln!();
+    debug_assert_eq!(
+        rendered,
+        video::Rendered::Finished,
+        "nothing stops a render from the command line"
+    );
+    Ok(())
 }
 
 fn print_report(report: &Report, decoded: std::time::Duration) {

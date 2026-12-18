@@ -212,7 +212,7 @@ fn render(image: &CIImage) -> Result<Scene> {
 /// all three channels equal, which real highlights almost never do. The
 /// brightest neutral pixel sets the level; at least 16 pixels (and 1 in
 /// 200,000) within 2% of it count as clipping.
-fn detect_clipping(pixels: &[f32]) -> Option<f32> {
+pub fn detect_clipping(pixels: &[f32]) -> Option<f32> {
     let is_neutral = |pixel: &[f32; 4]| {
         let peak = pixel[0].max(pixel[1]).max(pixel[2]);
         let low = pixel[0].min(pixel[1]).min(pixel[2]);
