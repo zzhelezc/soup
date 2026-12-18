@@ -1,7 +1,7 @@
 //! The editor's settings panel, down the right of its window: a histogram of
 //! the print at the top, then the settings in sections that fold away,
 //! scrolling when the window is short, above a bar with the buttons. It is
-//! drawn in the manner of Lightroom Classic's Develop panel (see `look`).
+//! drawn in the manner of Mac OS 9's Platinum appearance (see `look`).
 //!
 //! Each slider has its name to its left and its value to its right. The
 //! value can be typed, and double-clicking the name puts the slider back to
@@ -21,7 +21,7 @@ use objc2_foundation::NSString;
 
 use std::cell::Cell;
 
-use super::look::{self, Histogram, Track};
+use super::look::{self, Bevel, Histogram, Track};
 use super::worker::{Picture, Showing};
 use super::{Choices, Format, Target};
 use crate::Medium;
@@ -53,10 +53,12 @@ const ROW_HEIGHT: f64 = 22.0;
 const HEADER_HEIGHT: f64 = 26.0;
 /// Space above the first row of a section and below its last.
 const SECTION_PADDING: f64 = 8.0;
-/// Width of the triangle at the right of a section's band.
+/// Width of the triangle at the left of a section's band.
 const ARROW_WIDTH: f64 = 14.0;
+/// Space either side of a section's name, clear of its band's stripes.
+const NAME_PADDING: f64 = 6.0;
 const OPEN_ARROW: &str = "▼";
-const FOLDED_ARROW: &str = "◀";
+const FOLDED_ARROW: &str = "▶";
 /// Height of the histogram at the top of the panel, and the space around
 /// the bars in it.
 const HISTOGRAM_HEIGHT: f64 = 112.0;
@@ -182,33 +184,44 @@ impl Controls {
     ) -> Result<Controls> {
         let bounds = content.bounds();
         let height = bounds.size.height;
-        let panel = look::grey_view(
+        let panel = look::bevel(
             mtm,
             rect(bounds.size.width - PANEL_WIDTH, 0.0, PANEL_WIDTH, height),
-            look::PANEL,
-        );
+            Bevel::Raised,
+        )
+        .into_super();
         panel.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         content.addSubview(&panel);
 
-        let histogram_back = look::grey_view(
+        let histogram_back = look::bevel(
             mtm,
             rect(0.0, height - HISTOGRAM_HEIGHT, PANEL_WIDTH, HISTOGRAM_HEIGHT),
-            look::HISTOGRAM_BACK,
+            Bevel::Raised,
         );
         histogram_back.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         panel.addSubview(&histogram_back);
-        let histogram = look::grey_view(
+        let histogram_frame = rect(
+            HISTOGRAM_INSET,
+            HISTOGRAM_INSET,
+            PANEL_WIDTH - 2.0 * HISTOGRAM_INSET,
+            HISTOGRAM_HEIGHT - 2.0 * HISTOGRAM_INSET,
+        );
+        // The histogram sits in a well two points bigger than it, whose
+        // edges sink it into the panel.
+        let well = look::bevel(
             mtm,
             rect(
-                HISTOGRAM_INSET,
-                HISTOGRAM_INSET,
-                PANEL_WIDTH - 2.0 * HISTOGRAM_INSET,
-                HISTOGRAM_HEIGHT - 2.0 * HISTOGRAM_INSET,
+                HISTOGRAM_INSET - 2.0,
+                HISTOGRAM_INSET - 2.0,
+                histogram_frame.size.width + 4.0,
+                histogram_frame.size.height + 4.0,
             ),
-            look::HISTOGRAM_BACK,
+            Bevel::Sunken { white: 1.0 },
         );
+        histogram_back.addSubview(&well);
+        let histogram = look::grey_view(mtm, histogram_frame, 1.0);
         histogram.setToolTip(Some(&NSString::from_str(
             "How much of the print is at each level of red, green and blue, from black at the left to white at the right",
         )));
@@ -745,11 +758,9 @@ fn bar(
     panel: &NSView,
     target: &Target,
 ) -> Result<(Retained<NSProgressIndicator>, Retained<NSButton>)> {
-    let bar = look::grey_view(mtm, rect(0.0, 0.0, PANEL_WIDTH, BAR_HEIGHT), look::BAND);
+    let bar = look::bevel(mtm, rect(0.0, 0.0, PANEL_WIDTH, BAR_HEIGHT), Bevel::Raised);
     bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxYMargin);
     panel.addSubview(&bar);
-    let line = look::grey_view(mtm, rect(0.0, BAR_HEIGHT - 1.0, PANEL_WIDTH, 1.0), look::LINE);
-    bar.addSubview(&line);
 
     let spinner_size = 16.0;
     let spinner = NSProgressIndicator::initWithFrame(
@@ -793,9 +804,7 @@ fn bar(
             height,
         ));
         bar.addSubview(&button);
-        let main = action == sel!(save:);
-        look::flat_button(&button, main);
-        if main {
+        if action == sel!(save:) {
             save = Some(button);
         }
     }
@@ -821,10 +830,7 @@ fn printing_index(printing: Printing) -> usize {
 /// A push button that sends `action` to `target`, with `tip` as its
 /// tooltip.
 fn button(mtm: MainThreadMarker, target: &Target, title: &str, action: Sel, tip: &str) -> Retained<NSButton> {
-    // SAFETY: the target is an object with the action's method.
-    let button = unsafe {
-        NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm)
-    };
+    let button = look::button(mtm, title, target, action);
     button.setToolTip(Some(&NSString::from_str(tip)));
     button
 }
@@ -984,21 +990,36 @@ impl Layout<'_> {
         }
     }
 
-    /// Starts a section called `title`. Its name sits at the right of its
-    /// band, before the triangle.
+    /// Starts a section called `title`. Its band is striped, with its name
+    /// in the middle and a triangle at the left, each on a plain patch of
+    /// the face.
     fn section(&mut self, title: &str) {
         self.end_section();
-        let header = look::grey_view(self.mtm, rect(0.0, 0.0, PANEL_WIDTH, HEADER_HEIGHT), look::BAND);
-        let line = look::grey_view(self.mtm, rect(0.0, 0.0, PANEL_WIDTH, 1.0), look::LINE);
-        header.addSubview(&line);
-        let name = look::label(self.mtm, title, look::VALUE);
-        name.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        name.setAlignment(NSTextAlignment::Right);
-        name.setFrame(rect(INSET, 5.0, INNER_WIDTH - ARROW_WIDTH, 16.0));
+        let header = look::bevel(
+            self.mtm,
+            rect(0.0, 0.0, PANEL_WIDTH, HEADER_HEIGHT),
+            Bevel::Striped,
+        )
+        .into_super();
+        let name = look::label(self.mtm, title, look::TEXT, 12.0);
+        name.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+        name.setAlignment(NSTextAlignment::Center);
+        name.setDrawsBackground(true);
+        name.setBackgroundColor(Some(&look::grey(look::FACE, 1.0)));
+        name.sizeToFit();
+        let name_width = name.frame().size.width + 2.0 * NAME_PADDING;
+        name.setFrame(rect(
+            ((PANEL_WIDTH - name_width) / 2.0).round(),
+            5.0,
+            name_width,
+            16.0,
+        ));
         header.addSubview(&name);
-        let arrow = look::label(self.mtm, OPEN_ARROW, look::LABEL);
-        arrow.setAlignment(NSTextAlignment::Right);
-        arrow.setFrame(rect(PANEL_WIDTH - INSET - ARROW_WIDTH, 5.0, ARROW_WIDTH, 16.0));
+        let arrow = look::label(self.mtm, OPEN_ARROW, look::TEXT, 9.0);
+        arrow.setAlignment(NSTextAlignment::Center);
+        arrow.setDrawsBackground(true);
+        arrow.setBackgroundColor(Some(&look::grey(look::FACE, 1.0)));
+        arrow.setFrame(rect(INSET - 4.0, 6.0, ARROW_WIDTH, 14.0));
         header.addSubview(&arrow);
         // SAFETY: the target is an object with the `toggleSection:` method.
         let click = unsafe {
@@ -1032,16 +1053,15 @@ impl Layout<'_> {
     /// A row with `title` in the names' column and a pop-up menu of `items`
     /// beside it.
     fn popup(&mut self, title: &str, items: &[String], selected: usize) -> Retained<NSPopUpButton> {
-        let name = look::label(self.mtm, title, look::LABEL);
+        let name = look::label(self.mtm, title, look::TEXT, look::TYPE_SIZE);
         name.setAlignment(NSTextAlignment::Right);
         self.add(&name, self.frame(0.0, 4.0, NAME_WIDTH, 15.0));
-        let frame = self.frame(CONTROL_LEFT - 4.0, 0.0, INNER_WIDTH - CONTROL_LEFT + 4.0, 22.0);
-        let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), frame, false);
+        let frame = self.frame(CONTROL_LEFT, 0.0, INNER_WIDTH - CONTROL_LEFT, 22.0);
+        let popup = look::popup(self.mtm, frame);
         for item in items {
             popup.addItemWithTitle(&NSString::from_str(item));
         }
         popup.selectItemAtIndex(selected as isize);
-        look::plain_popup(&popup);
         self.connect_popup(&popup, sel!(changed:));
         self.add(&popup, frame);
         self.y += ROW_HEIGHT + 2.0;
@@ -1062,7 +1082,7 @@ impl Layout<'_> {
         self.tags += 1;
         let tag = self.tags;
 
-        let name = look::label(self.mtm, title, look::LABEL);
+        let name = look::label(self.mtm, title, look::TEXT, look::TYPE_SIZE);
         name.setAlignment(NSTextAlignment::Right);
         name.setTag(tag);
         let tip = format!("In {}. Double-click to reset.", unit.name());
@@ -1087,7 +1107,7 @@ impl Layout<'_> {
             self.target,
             sel!(changed:),
         );
-        let slider_width = INNER_WIDTH - CONTROL_LEFT - VALUE_WIDTH - 4.0;
+        let slider_width = INNER_WIDTH - CONTROL_LEFT - VALUE_WIDTH - 8.0;
         self.add(&slider, self.frame(CONTROL_LEFT, 0.0, slider_width, ROW_HEIGHT));
 
         let field = NSTextField::initWithFrame(NSTextField::alloc(self.mtm), CGRect::default());
@@ -1096,11 +1116,8 @@ impl Layout<'_> {
         field.setEditable(true);
         field.setSelectable(true);
         field.setAlignment(NSTextAlignment::Right);
-        field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-            look::TYPE_SIZE,
-            0.0,
-        )));
-        field.setTextColor(Some(&look::grey(look::VALUE, 1.0)));
+        field.setFont(Some(&look::font(look::TYPE_SIZE)));
+        field.setTextColor(Some(&look::grey(look::TEXT, 1.0)));
         field.setTag(tag);
         field.setToolTip(Some(&NSString::from_str("Type a value and press Return")));
         // SAFETY: the target is an object with the `typed:` method.
@@ -1108,9 +1125,16 @@ impl Layout<'_> {
             field.setTarget(Some(self.target));
             field.setAction(Some(sel!(typed:)));
         }
+        // The value sits in a white box sunk into the panel, as text to be
+        // typed did.
+        let well = look::bevel(self.mtm, CGRect::default(), Bevel::Sunken { white: 1.0 });
+        self.add(
+            &well,
+            self.frame(INNER_WIDTH - VALUE_WIDTH, 2.0, VALUE_WIDTH, 18.0),
+        );
         self.add(
             &field,
-            self.frame(INNER_WIDTH - VALUE_WIDTH, 4.0, VALUE_WIDTH, 15.0),
+            self.frame(INNER_WIDTH - VALUE_WIDTH + 2.0, 4.0, VALUE_WIDTH - 5.0, 14.0),
         );
         self.y += ROW_HEIGHT;
         Slider {
@@ -1127,19 +1151,18 @@ impl Layout<'_> {
     fn note(&mut self) -> Retained<NSTextField> {
         let note = NSTextField::wrappingLabelWithString(&NSString::from_str(""), self.mtm);
         note.setTextColor(Some(&look::grey(look::NOTE, 1.0)));
-        note.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+        note.setFont(Some(&look::font(look::NOTE_SIZE)));
         self.add(&note, self.frame(0.0, 2.0, INNER_WIDTH, 28.0));
         self.y += 32.0;
         note
     }
 
-    /// A flat button, in the controls' column, that sends `action`.
+    /// A push button, in the controls' column, that sends `action`.
     fn button(&mut self, title: &str, action: Sel, tip: &str) -> Retained<NSButton> {
         let button = button(self.mtm, self.target, title, action, tip);
-        look::flat_button(&button, false);
         self.add(
             &button,
-            self.frame(CONTROL_LEFT, 1.0, INNER_WIDTH - CONTROL_LEFT, 20.0),
+            self.frame(CONTROL_LEFT, 0.0, INNER_WIDTH - CONTROL_LEFT, 22.0),
         );
         self.y += ROW_HEIGHT + 4.0;
         button

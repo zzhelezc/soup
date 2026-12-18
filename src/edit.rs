@@ -38,7 +38,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication,
     NSApplicationActivationPolicy, NSClickGestureRecognizer, NSMenu, NSMenuItem, NSModalResponseOK,
     NSSavePanel, NSScreen, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
@@ -274,7 +274,7 @@ fn open(
     let screen = NSScreen::mainScreen(mtm).context("there is no screen to show the print on")?;
     let window = view::open_window(mtm, &screen, opened.aspect, PANEL_WIDTH);
     // SAFETY: an AppKit constant, always set.
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).as_deref());
     window.setContentMinSize(SMALLEST_WINDOW);
     let title = photo.file_name().unwrap_or_default().to_string_lossy();
     window.setTitle(&NSString::from_str(&format!("{title} · soup")));
@@ -284,11 +284,12 @@ fn open(
     let pictures = pictures_frame(bounds, opened.clip.is_some());
     let target = Target::new(mtm);
     let zoom = Zoom::new(mtm, &content, pictures, &target)?;
-    // The status line, and a clip's timeline, sit on a dark strip under the
-    // picture.
-    let strip = look::bottom_band(mtm, &content, pictures.origin.y);
+    // The status line, and a clip's timeline, sit on a raised strip under
+    // the picture.
+    let strip = look::bottom_band(mtm, &content, pictures.origin.y).into_super();
     let status = view::status_line(mtm, &content, width);
-    status.setTextColor(Some(&look::grey(look::LABEL, 1.0)));
+    status.setTextColor(Some(&look::grey(look::TEXT, 1.0)));
+    status.setFont(Some(&look::font(look::TYPE_SIZE)));
 
     let timeline = opened.clip.as_ref().map(|clip| {
         let strip = CGRect {
@@ -672,7 +673,7 @@ struct Editor {
     timer: Retained<NSTimer>,
     window: Retained<NSWindow>,
     content: Retained<NSView>,
-    /// The dark strip under the picture.
+    /// The raised strip under the picture.
     strip: Retained<NSView>,
     zoom: Zoom,
     /// The two edits in compare mode, over the zoom view.

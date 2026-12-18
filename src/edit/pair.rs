@@ -1,5 +1,5 @@
 //! Two edits side by side, each with its name under it. Clicking a picture
-//! selects its edit, which is ringed in light grey, and the panel shows its
+//! selects its edit, which is ringed in black, and the panel shows its
 //! settings.
 
 use std::cell::Cell;
@@ -115,14 +115,14 @@ impl Pair {
 
     /// Rings the picture of the edit at `index`, and brightens its name.
     pub(super) fn select(&self, index: usize) {
-        let ring = NSColor::colorWithWhite_alpha(0.85, 1.0).CGColor();
+        let ring = NSColor::colorWithWhite_alpha(0.0, 1.0).CGColor();
         for (each, (picture, name)) in self.ivars().pictures.iter().zip(&self.ivars().names).enumerate() {
             let selected = each == index;
             if let Some(layer) = picture.layer() {
                 layer.setBorderWidth(if selected { RING } else { 0.0 });
                 layer.setBorderColor(Some(&ring));
             }
-            let grey = if selected { 0.95 } else { 0.55 };
+            let grey = if selected { 0.0 } else { 0.3 };
             name.setTextColor(Some(&NSColor::colorWithWhite_alpha(grey, 1.0)));
         }
     }

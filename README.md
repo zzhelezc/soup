@@ -265,11 +265,15 @@ print scaled to the same size. The crystals stay the same while you edit, so
 a change of setting doesn't also change the grain; **New grain** picks new
 ones.
 
-The panel is laid out in the manner of Lightroom Classic's Develop panel:
-dark greys, a histogram of the print at the top, and the settings in
-sections. Click a section's name to fold it away, and again to open it.
-Each slider has its name on its left and its value on its right; Warmth
-and Tint are shaded with the colours they move the print towards. Click a
+The editor is drawn in the manner of Mac OS 9's Platinum appearance: light
+grey raised faces, black Geneva type, buttons with rounded outlines,
+pop-up menus with their triangle in a box, and sliders with a pointed
+thumb in a sunken groove. A histogram of the print sits in a well at the
+top of the panel, and the settings are in sections whose bands are
+striped like an old window's title bar. Click a section's band to fold it
+away, as a window shade did, and again to open it. Each slider has its
+name on its left and its value, in a white box, on its right; Warmth and
+Tint are shaded with the colours they move the print towards. Click a
 value to type one, and double-click a slider's name to put it back to
 soup's default; the name's tooltip says what the value counts. The panel
 scrolls if the window is too short for it.

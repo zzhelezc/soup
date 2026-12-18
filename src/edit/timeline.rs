@@ -4,9 +4,7 @@
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSFont, NSSlider, NSTextAlignment, NSTextField, NSView,
-};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSButton, NSSlider, NSTextAlignment, NSTextField, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
@@ -22,6 +20,8 @@ const TIME_WIDTH: f64 = 210.0;
 
 /// Width of each button beside the slider.
 const BUTTON_WIDTH: f64 = 84.0;
+/// Space between the buttons, in points.
+const BUTTON_GAP: f64 = 4.0;
 
 pub(super) struct Timeline {
     slider: Retained<NSSlider>,
@@ -85,24 +85,17 @@ impl Timeline {
 
         let mut made_buttons = Vec::with_capacity(buttons.len());
         for (index, (title, action, tip)) in buttons.into_iter().enumerate() {
-            // SAFETY: the target is an object with the action's method.
-            let button = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(title),
-                    Some(target),
-                    Some(action),
-                    mtm,
-                )
-            };
-            look::flat_button(&button, false);
+            let button = look::button(mtm, title, target, action);
             button.setToolTip(Some(&NSString::from_str(tip)));
             button.setFrame(CGRect {
                 origin: CGPoint {
-                    x: frame.origin.x + slider_width + gap + BUTTON_WIDTH * index as f64,
+                    // Each button is a little narrower than its share,
+                    // to leave a gap between their outlines.
+                    x: frame.origin.x + slider_width + gap + BUTTON_WIDTH * index as f64 + BUTTON_GAP / 2.0,
                     y: frame.origin.y + (frame.size.height - 24.0) / 2.0,
                 },
                 size: CGSize {
-                    width: BUTTON_WIDTH,
+                    width: BUTTON_WIDTH - BUTTON_GAP,
                     height: 24.0,
                 },
             });
@@ -114,8 +107,8 @@ impl Timeline {
         }
 
         let time = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        time.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0)));
-        time.setTextColor(Some(&look::grey(look::LABEL, 1.0)));
+        time.setFont(Some(&look::font(look::TYPE_SIZE)));
+        time.setTextColor(Some(&look::grey(look::TEXT, 1.0)));
         time.setAlignment(NSTextAlignment::Right);
         // Two lines: the frame on screen, and what a render renders.
         time.setFrame(CGRect {

@@ -19,6 +19,16 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
+### Changed
+
+- The editor is restyled in the manner of Mac OS 9's Platinum appearance,
+  in place of the dark look: light grey raised faces, Geneva type, outlined
+  push buttons, boxed pop-up menus, sliders with pointed thumbs, checkboxes
+  whose tick reaches past the box, value boxes sunk into the panel, section
+  bands striped like a title bar, and the histogram in a white well.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added
@@ -232,6 +242,7 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.10.0]: #0100---2026-12-18
 [0.9.0]: #090---2026-12-18
 [0.8.0]: #080---2026-12-18
 [0.7.2]: #072---2026-12-18
