@@ -6,13 +6,15 @@ use std::ptr::NonNull;
 
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB};
 use objc2_core_image::{CIContext, CIImage, CIRAWFilter, kCIFormatRGBAf};
 use objc2_foundation::{NSString, NSURL};
+use objc2_image_io::CGImageSource;
 
 /// Linear scene light in extended linear sRGB: 0.18 is middle grey and
 /// values may exceed 1.
+#[derive(Clone)]
 pub struct Scene {
     pub width: usize,
     pub height: usize,
@@ -46,7 +48,14 @@ pub fn load(path: &Path, white: White, film_kelvin: f32) -> Result<Scene> {
 
     // SAFETY: plain Core Image calls on objects we own.
     let (image, raw) = unsafe {
-        match CIRAWFilter::filterWithImageURL(&url) {
+        // CIRAWFilter opens JPEGs, TIFFs and PNGs too, so ask ImageIO what
+        // the file is first.
+        let filter = if is_camera_raw(path) {
+            CIRAWFilter::filterWithImageURL(&url)
+        } else {
+            None
+        };
+        match filter {
             Some(filter) => {
                 configure_raw(&filter, white, film_kelvin);
                 let image = filter.outputImage().with_context(|| {
@@ -66,6 +75,64 @@ pub fn load(path: &Path, white: White, film_kelvin: f32) -> Result<Scene> {
     scene.raw = raw;
     scene.clip_level = detect_clipping(&scene.pixels);
     Ok(scene)
+}
+
+/// Whether ImageIO reads `path` as a camera RAW file. Every camera RAW type
+/// macOS knows, DNG and Apple ProRAW included, has a type identifier ending
+/// in `raw-image`, such as `com.adobe.raw-image` or `com.sony.arw-raw-image`.
+fn is_camera_raw(path: &Path) -> bool {
+    let Some(url) = CFURL::from_file_path(path) else {
+        return false;
+    };
+    // SAFETY: a file URL and no options.
+    let Some(source) = (unsafe { CGImageSource::with_url(&url, None) }) else {
+        return false;
+    };
+    // SAFETY: asks a live source for its type.
+    unsafe { source.r#type() }.is_some_and(|kind| kind.to_string().ends_with("raw-image"))
+}
+
+impl Scene {
+    /// The scene scaled down so its longer side is at most `longest`
+    /// pixels, each new pixel the average of the light that fell on it.
+    pub fn downsampled(&self, longest: usize) -> Scene {
+        let scale = longest as f64 / self.width.max(self.height) as f64;
+        if scale >= 1.0 {
+            return self.clone();
+        }
+        let width = ((self.width as f64 * scale).round() as usize).max(1);
+        let height = ((self.height as f64 * scale).round() as usize).max(1);
+        let mut pixels = vec![0.0f32; width * height * 4];
+        for y in 0..height {
+            let top = y * self.height / height;
+            let bottom = ((y + 1) * self.height / height).max(top + 1);
+            for x in 0..width {
+                let left = x * self.width / width;
+                let right = ((x + 1) * self.width / width).max(left + 1);
+                let mut sum = [0.0f32; 4];
+                for source_y in top..bottom {
+                    for source_x in left..right {
+                        let index = (source_y * self.width + source_x) * 4;
+                        for channel in 0..4 {
+                            sum[channel] += self.pixels[index + channel];
+                        }
+                    }
+                }
+                let count = ((bottom - top) * (right - left)) as f32;
+                let index = (y * width + x) * 4;
+                for channel in 0..4 {
+                    pixels[index + channel] = sum[channel] / count;
+                }
+            }
+        }
+        Scene {
+            width,
+            height,
+            pixels,
+            raw: self.raw,
+            clip_level: self.clip_level,
+        }
+    }
 }
 
 /// Turns off everything in Apple's RAW pipeline that would stand in for
@@ -169,4 +236,39 @@ fn detect_clipping(pixels: &[f32]) -> Option<f32> {
         .count();
     let pixel_count = pixels.len() / 4;
     (pinned >= 16 && pinned * 200_000 >= pixel_count).then_some(level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(width: usize, height: usize, pixels: Vec<f32>) -> Scene {
+        Scene {
+            width,
+            height,
+            pixels,
+            raw: true,
+            clip_level: None,
+        }
+    }
+
+    #[test]
+    fn downsampling_averages_the_light() {
+        // A 4×2 scene of two 2×2 blocks, one dark and one bright.
+        let dark = [0.1, 0.2, 0.3, 1.0];
+        let bright = [0.5, 0.6, 0.7, 1.0];
+        let row = [dark, dark, bright, bright].concat();
+        let full = scene(4, 2, row.repeat(2));
+        let small = full.downsampled(2);
+        assert_eq!((small.width, small.height), (2, 1));
+        assert_eq!(small.pixels, [dark, bright].concat());
+    }
+
+    #[test]
+    fn a_small_scene_is_not_enlarged() {
+        let full = scene(2, 1, vec![0.25; 8]);
+        let same = full.downsampled(100);
+        assert_eq!((same.width, same.height), (2, 1));
+        assert_eq!(same.pixels, full.pixels);
+    }
 }

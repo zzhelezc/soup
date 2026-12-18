@@ -30,7 +30,7 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent,
+    NSApplication, NSLineBreakMode, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent,
     NSEventMask, NSFont, NSScreen, NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWindowWillCloseNotification,
 };
 use objc2_core_foundation::{
@@ -77,18 +77,14 @@ const XDR_PEAK: f32 = 1600.0;
 /// the white of Apple's Photography reference mode.
 const ASSUMED_WHITE: f32 = 160.0;
 
-/// Reflectance of the mat around the print: the mid-grey background the
-/// appearance model assumes.
-const MAT_REFLECTANCE: f32 = 0.2;
-
 /// Width of the unprinted paper around the picture, as a fraction of the
 /// picture's shorter side.
 const PAPER_BORDER: f32 = 0.04;
 
 /// Space around the print in the window, in points, and below it for the
 /// status line.
-const MARGIN: f64 = 28.0;
-const STATUS_HEIGHT: f64 = 30.0;
+pub(crate) const MARGIN: f64 = 28.0;
+pub(crate) const STATUS_HEIGHT: f64 = 30.0;
 
 /// Shows `paths` in a window, one at a time, until the window closes.
 /// Doesn't return: closing the window ends the process.
@@ -102,14 +98,12 @@ pub fn run(paths: Vec<PathBuf>, options: Options) -> Result<()> {
     let screen = NSScreen::mainScreen(mtm).context("there is no screen to show the print on")?;
     let first = Picture::load(&paths[0], largest_pixels(&screen))?;
 
-    let window = open_window(mtm, &screen, first.width as f64 / first.height as f64);
+    let window = open_window(mtm, &screen, first.width as f64 / first.height as f64, 0.0);
     let content = window.contentView().context("the window has no content view")?;
-    content.setWantsLayer(true);
     let frame = content.bounds();
-
-    // The print sits in its own view, inset so the mat shows around it.
-    let print_view = NSView::initWithFrame(
-        NSView::alloc(mtm),
+    let mount = Mount::new(
+        mtm,
+        &content,
         CGRect {
             origin: CGPoint {
                 x: MARGIN,
@@ -120,34 +114,9 @@ pub fn run(paths: Vec<PathBuf>, options: Options) -> Result<()> {
                 height: frame.size.height - MARGIN - STATUS_HEIGHT,
             },
         },
-    );
-    print_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
-    print_view.setWantsLayer(true);
-    content.addSubview(&print_view);
-    let print_layer = print_view.layer().context("the print's view has no layer")?;
-    // SAFETY: Core Animation constants, always set.
-    unsafe {
-        print_layer.setContentsGravity(kCAGravityResizeAspect);
-        print_layer.setMinificationFilter(kCAFilterTrilinear);
-    }
-    // Asking for HDR lets an XDR screen show paper brighter than its white,
-    // and makes macOS report the headroom that reveals the white's luminance.
-    // Its replacement, `preferredDynamicRange`, needs macOS 26.
-    #[allow(deprecated)]
-    print_layer.setWantsExtendedDynamicRangeContent(true);
+    )?;
 
-    let status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    status.setFrame(CGRect {
-        origin: CGPoint { x: MARGIN, y: 6.0 },
-        size: CGSize {
-            width: frame.size.width - 2.0 * MARGIN,
-            height: STATUS_HEIGHT - 10.0,
-        },
-    });
-    status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMaxYMargin);
-    status.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.72, 1.0)));
-    status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-    content.addSubview(&status);
+    let status = status_line(mtm, &content, frame.size.width - 2.0 * MARGIN);
 
     let viewer = Rc::new(RefCell::new(Viewer {
         paths,
@@ -157,10 +126,10 @@ pub fn run(paths: Vec<PathBuf>, options: Options) -> Result<()> {
         display_white: options.display_white,
         surround: options.room,
         matched: true,
+        border: true,
         shown_on: None,
         window: window.clone(),
-        mat_layer: content.layer().context("the window's view has no layer")?,
-        print_layer,
+        mount,
         status,
     }));
     viewer.borrow_mut().show();
@@ -174,6 +143,7 @@ pub fn run(paths: Vec<PathBuf>, options: Options) -> Result<()> {
             match key {
                 KEY_ESCAPE | KEY_Q => NSApplication::sharedApplication(mtm).terminate(None),
                 KEY_M => viewer.toggle_match(),
+                KEY_B => viewer.toggle_border(),
                 KEY_LEFT => viewer.step(-1),
                 KEY_RIGHT => viewer.step(1),
                 KEY_UP => viewer.change_light(std::f32::consts::SQRT_2),
@@ -222,6 +192,7 @@ pub fn run(paths: Vec<PathBuf>, options: Options) -> Result<()> {
 
 const KEY_Q: u16 = 12;
 const KEY_M: u16 = 46;
+const KEY_B: u16 = 11;
 const KEY_ESCAPE: u16 = 53;
 const KEY_LEFT: u16 = 123;
 const KEY_RIGHT: u16 = 124;
@@ -238,11 +209,12 @@ struct Viewer {
     surround: Surround,
     /// Whether to show prints as on paper, or as their files say.
     matched: bool,
+    /// Whether a print shown as on paper has a border of unprinted paper.
+    border: bool,
     /// The screen the picture was last shown for.
     shown_on: Option<ScreenInfo>,
     window: Retained<NSWindow>,
-    mat_layer: Retained<CALayer>,
-    print_layer: Retained<CALayer>,
+    mount: Mount,
     status: Retained<NSTextField>,
 }
 
@@ -270,21 +242,21 @@ impl Viewer {
                 surround: self.surround,
             };
             let lut = Lut::print_to_screen(&room, &screen);
-            let print = self.picture.matched(&lut);
-            let mat = lut.apply([srgb_encode(MAT_REFLECTANCE); 3]);
-            self.set_layers(print.as_deref(), linear_p3(mat).as_deref());
+            if let Some(pixels) = self.picture.display_p3() {
+                let print = on_paper(&pixels, self.picture.width, self.picture.height, &lut, self.border);
+                self.mount.show_linear(&print, lut.apply([srgb_encode(MAT_REFLECTANCE); 3]));
+            }
             let paper = lut.apply([1.0; 3])[1] * info.white;
             format!(
                 "{} · as on paper under {:.0} lux of D50: paper shows at {paper:.0} cd/m² · {} · {} room    \
-                 M as the file says   ↑↓ light   ←→ next",
+                 M as the file says   B border   ↑↓ light   ←→ next",
                 self.picture.describe(),
                 room.illuminance,
                 info.describe(),
                 room_name(self.surround),
             )
         } else {
-            let mat = srgb_grey(MAT_REFLECTANCE);
-            self.set_layers(Some(&self.picture.image), mat.as_deref());
+            self.mount.show_as_is(&self.picture.image);
             let how = if paper_print {
                 "as the file says    M as on paper"
             } else {
@@ -309,18 +281,13 @@ impl Viewer {
         }
     }
 
-    fn set_layers(&self, print: Option<&CGImage>, mat: Option<&CGColor>) {
-        let print: Option<&AnyObject> = print.map(|image| {
-            let image: &CFType = image;
-            image.as_ref()
-        });
-        // SAFETY: a layer's contents may be a CGImage.
-        unsafe { self.print_layer.setContents(print) };
-        self.mat_layer.setBackgroundColor(mat);
-    }
-
     fn toggle_match(&mut self) {
         self.matched = !self.matched;
+        self.show();
+    }
+
+    fn toggle_border(&mut self) {
+        self.border = !self.border;
         self.show();
     }
 
@@ -419,45 +386,10 @@ impl Picture {
         }
     }
 
-    /// The print with a border of unprinted paper, each colour looked up in
-    /// `lut`, as linear extended Display P3.
-    fn matched(&self, lut: &Lut) -> Option<CFRetained<CGImage>> {
-        let source = self.display_p3()?;
-        let (pixels, out_width, out_height) = on_paper(&source, self.width, self.height, lut);
-
-        // SAFETY: a system colour space constant, always set.
-        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }))?;
-        // SAFETY: f32 has no padding and any byte pattern is a valid u8, so
-        // the floats can be read as their bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
-        let data = CFData::from_bytes(bytes);
-        let provider = CGDataProvider::with_cf_data(Some(&data))?;
-        let info = CGBitmapInfo(
-            CGImageAlphaInfo::NoneSkipLast.0 | CGImageComponentInfo::Float.0 | CGImageByteOrderInfo::Order32Little.0,
-        );
-        // SAFETY: the provider holds out_width × out_height pixels of four
-        // 32-bit floats, rows packed with no padding.
-        unsafe {
-            CGImage::new(
-                out_width,
-                out_height,
-                32,
-                128,
-                out_width * 16,
-                Some(&space),
-                info,
-                Some(&provider),
-                std::ptr::null(),
-                false,
-                CGColorRenderingIntent::RenderingIntentDefault,
-            )
-        }
-    }
-
-    /// The image's pixels in Display P3, as 16-bit RGBA encoded with the
-    /// sRGB curve. A paper print is already Display P3, so this only
+    /// The image's pixels in Display P3, as RGBA from 0 to 1 encoded with
+    /// the sRGB curve. A paper print is already Display P3, so this only
     /// unpacks it.
-    fn display_p3(&self) -> Option<Vec<u16>> {
+    fn display_p3(&self) -> Option<Vec<f32>> {
         let (width, height) = (self.width, self.height);
         let mut pixels = vec![0u16; width * height * 4];
         // SAFETY: a system colour space constant, always set.
@@ -486,15 +418,137 @@ impl Picture {
         };
         CGContext::draw_image(Some(&context), whole, Some(&self.image));
         drop(context);
-        Some(pixels)
+        Some(pixels.iter().map(|&value| value as f32 / 65535.0).collect())
     }
 }
 
-/// Looks up every pixel of `source`, 16-bit RGBA Display P3, in `lut`,
-/// and puts a border of unprinted paper around it. Returns linear RGBA and
-/// the bordered width and height.
-fn on_paper(source: &[u16], width: usize, height: usize, lut: &Lut) -> (Vec<f32>, usize, usize) {
-    let border = (PAPER_BORDER * width.min(height) as f32).round() as usize;
+/// Adds a line of text along the bottom of `content`, `width` points wide,
+/// for saying what is shown.
+pub(crate) fn status_line(mtm: MainThreadMarker, content: &NSView, width: f64) -> Retained<NSTextField> {
+    let status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    status.setFrame(CGRect {
+        origin: CGPoint { x: MARGIN, y: 6.0 },
+        size: CGSize {
+            width,
+            height: STATUS_HEIGHT - 10.0,
+        },
+    });
+    status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMaxYMargin);
+    status.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.72, 1.0)));
+    status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    content.addSubview(&status);
+    status
+}
+
+/// The grey mat in a window and the print on it.
+pub(crate) struct Mount {
+    mat: Retained<CALayer>,
+    print: Retained<CALayer>,
+}
+
+impl Mount {
+    /// Makes `parent`'s background the mat and puts a view for the print
+    /// at `frame` in it, growing with `parent`.
+    pub(crate) fn new(mtm: MainThreadMarker, parent: &NSView, frame: CGRect) -> Result<Mount> {
+        parent.setWantsLayer(true);
+        let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        view.setWantsLayer(true);
+        parent.addSubview(&view);
+        let print = view.layer().context("the print's view has no layer")?;
+        // SAFETY: Core Animation constants, always set.
+        unsafe {
+            print.setContentsGravity(kCAGravityResizeAspect);
+            print.setMinificationFilter(kCAFilterTrilinear);
+        }
+        // Asking for HDR lets an XDR screen show paper brighter than its
+        // white, and makes macOS report the headroom that reveals the white's
+        // luminance. Its replacement, `preferredDynamicRange`, needs macOS 26.
+        #[allow(deprecated)]
+        print.setWantsExtendedDynamicRangeContent(true);
+        Ok(Mount {
+            mat: parent.layer().context("the window's view has no layer")?,
+            print,
+        })
+    }
+
+    /// Shows `image` on a mat of `mat`, both linear extended Display P3.
+    pub(crate) fn show_linear(&self, image: &LinearImage, mat: [f32; 3]) {
+        self.set(
+            linear_p3_image(&image.pixels, image.width, image.height).as_deref(),
+            linear_p3(mat).as_deref(),
+        );
+    }
+
+    /// Shows an image as its colour profile says, on a neutral mat.
+    pub(crate) fn show_as_is(&self, image: &CGImage) {
+        self.set(Some(image), srgb_grey(MAT_REFLECTANCE).as_deref());
+    }
+
+    fn set(&self, print: Option<&CGImage>, mat: Option<&CGColor>) {
+        let print: Option<&AnyObject> = print.map(|image| {
+            let image: &CFType = image;
+            image.as_ref()
+        });
+        // SAFETY: a layer's contents may be a CGImage.
+        unsafe { self.print.setContents(print) };
+        self.mat.setBackgroundColor(mat);
+    }
+}
+
+/// A CGImage of linear extended Display P3 RGBA floats.
+fn linear_p3_image(pixels: &[f32], width: usize, height: usize) -> Option<CFRetained<CGImage>> {
+    // SAFETY: a system colour space constant, always set.
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }))?;
+    // SAFETY: f32 has no padding and any byte pattern is a valid u8, so the
+    // floats can be read as their bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
+    let data = CFData::from_bytes(bytes);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let info = CGBitmapInfo(
+        CGImageAlphaInfo::NoneSkipLast.0 | CGImageComponentInfo::Float.0 | CGImageByteOrderInfo::Order32Little.0,
+    );
+    // SAFETY: the provider holds width × height pixels of four 32-bit
+    // floats, rows packed with no padding.
+    unsafe {
+        CGImage::new(
+            width,
+            height,
+            32,
+            128,
+            width * 16,
+            Some(&space),
+            info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+}
+
+/// An image of RGBA pixels in linear extended Display P3, rows packed from
+/// the top.
+pub(crate) struct LinearImage {
+    pub(crate) pixels: Vec<f32>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+/// Reflectance of the mat around the print: the mid-grey background the
+/// appearance model assumes.
+pub(crate) const MAT_REFLECTANCE: f32 = 0.2;
+
+/// How a print, RGBA Display P3 encoded with the sRGB curve, looks on paper:
+/// every pixel looked up in `lut`, with a border of unprinted paper around
+/// it if `border` is set.
+pub(crate) fn on_paper(source: &[f32], width: usize, height: usize, lut: &Lut, border: bool) -> LinearImage {
+    let border = if border {
+        (PAPER_BORDER * width.min(height) as f32).round() as usize
+    } else {
+        0
+    };
     let (out_width, out_height) = (width + 2 * border, height + 2 * border);
     let paper = lut.apply([1.0; 3]);
 
@@ -510,7 +564,7 @@ fn on_paper(source: &[u16], width: usize, height: usize, lut: &Lut) -> (Vec<f32>
                         let inside = (border..border + height).contains(&y) && (border..border + width).contains(&x);
                         let shown = if inside {
                             let index = ((y - border) * width + (x - border)) * 4;
-                            lut.apply([0, 1, 2].map(|channel| source[index + channel] as f32 / 65535.0))
+                            lut.apply([source[index], source[index + 1], source[index + 2]])
                         } else {
                             paper
                         };
@@ -520,18 +574,22 @@ fn on_paper(source: &[u16], width: usize, height: usize, lut: &Lut) -> (Vec<f32>
             });
         }
     });
-    (pixels, out_width, out_height)
+    LinearImage {
+        pixels,
+        width: out_width,
+        height: out_height,
+    }
 }
 
 /// What the viewer knows about a screen.
-struct ScreenInfo {
+pub(crate) struct ScreenInfo {
     name: String,
     profile: String,
     /// Luminance of the screen's white, in cd/m².
-    white: f32,
+    pub(crate) white: f32,
     white_from: WhiteFrom,
     /// The most the screen can show now, as a multiple of its white.
-    headroom: f32,
+    pub(crate) headroom: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -545,7 +603,7 @@ enum WhiteFrom {
 }
 
 impl ScreenInfo {
-    fn read(screen: &NSScreen, given: Option<f32>) -> ScreenInfo {
+    pub(crate) fn read(screen: &NSScreen, given: Option<f32>) -> ScreenInfo {
         let name = screen.localizedName().to_string();
         let profile = screen
             .colorSpace()
@@ -579,7 +637,7 @@ impl ScreenInfo {
             || (self.headroom / other.headroom - 1.0).abs() > 0.03
     }
 
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         let white = match self.white_from {
             WhiteFrom::Given => format!("white {:.0} cd/m²", self.white),
             WhiteFrom::Headroom => format!("white ≈ {:.0} cd/m²", self.white),
@@ -595,11 +653,12 @@ fn largest_pixels(screen: &NSScreen) -> usize {
     (size.width.max(size.height) * screen.backingScaleFactor()).round() as usize
 }
 
-fn open_window(mtm: MainThreadMarker, screen: &NSScreen, aspect: f64) -> Retained<NSWindow> {
-    // The largest window of the picture's shape that fits in 85% of the
-    // screen, with the mat and status line around it.
+/// Opens a window for a picture of `aspect` (width over height): the largest
+/// that fits in 85% of the screen, with the mat and status line around the
+/// picture and `beside` points to its right.
+pub(crate) fn open_window(mtm: MainThreadMarker, screen: &NSScreen, aspect: f64, beside: f64) -> Retained<NSWindow> {
     let visible = screen.visibleFrame();
-    let room_width = visible.size.width * 0.85 - 2.0 * MARGIN;
+    let room_width = visible.size.width * 0.85 - 2.0 * MARGIN - beside;
     let room_height = visible.size.height * 0.85 - MARGIN - STATUS_HEIGHT;
     let (width, height) = if room_width / room_height > aspect {
         (room_height * aspect, room_height)
@@ -609,7 +668,7 @@ fn open_window(mtm: MainThreadMarker, screen: &NSScreen, aspect: f64) -> Retaine
     let frame = CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
         size: CGSize {
-            width: width + 2.0 * MARGIN,
+            width: width + 2.0 * MARGIN + beside,
             height: height + MARGIN + STATUS_HEIGHT,
         },
     };
@@ -634,7 +693,7 @@ fn open_window(mtm: MainThreadMarker, screen: &NSScreen, aspect: f64) -> Retaine
     window
 }
 
-fn srgb_encode(linear: f32) -> f32 {
+pub(crate) fn srgb_encode(linear: f32) -> f32 {
     if linear <= 0.003_130_8 {
         12.92 * linear
     } else {
@@ -650,7 +709,7 @@ fn linear_p3([red, green, blue]: [f32; 3]) -> Option<CFRetained<CGColor>> {
     unsafe { CGColor::new(Some(&space), components.as_ptr()) }
 }
 
-fn srgb_grey(reflectance: f32) -> Option<CFRetained<CGColor>> {
+pub(crate) fn srgb_grey(reflectance: f32) -> Option<CFRetained<CGColor>> {
     // SAFETY: a system colour space constant, always set.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     let grey = srgb_encode(reflectance) as CGFloat;
@@ -680,21 +739,32 @@ mod tests {
     fn the_print_is_looked_up_inside_a_paper_border() {
         let lut = table();
         let (width, height) = (50, 25);
-        let grey = 30_000u16;
-        let source = [grey, grey, grey, 65535].repeat(width * height);
-        let (pixels, out_width, out_height) = on_paper(&source, width, height, &lut);
+        let grey = 0.45;
+        let source = [grey, grey, grey, 1.0].repeat(width * height);
+        let print = on_paper(&source, width, height, &lut, true);
         // The border is 4% of the shorter side: one pixel.
+        let (out_width, out_height) = (print.width, print.height);
         assert_eq!((out_width, out_height), (52, 27));
 
         let at = |x: usize, y: usize| {
             let index = (y * out_width + x) * 4;
-            [pixels[index], pixels[index + 1], pixels[index + 2]]
+            [print.pixels[index], print.pixels[index + 1], print.pixels[index + 2]]
         };
         assert_eq!(at(0, 0), lut.apply([1.0; 3]), "the corner should be paper");
         assert_eq!(at(out_width - 1, out_height - 1), lut.apply([1.0; 3]));
-        let expected = lut.apply([grey as f32 / 65535.0; 3]);
+        let expected = lut.apply([grey; 3]);
         for (x, y) in [(1, 1), (25, 13), (50, 25)] {
             assert_eq!(at(x, y), expected, "pixel ({x}, {y}) should be the print");
         }
+    }
+
+    #[test]
+    fn without_a_border_the_print_fills_the_image() {
+        let lut = table();
+        let grey = 0.45;
+        let source = [grey, grey, grey, 1.0].repeat(50 * 25);
+        let print = on_paper(&source, 50, 25, &lut, false);
+        assert_eq!((print.width, print.height), (50, 25));
+        assert_eq!(&print.pixels[..3], &lut.apply([grey; 3]));
     }
 }

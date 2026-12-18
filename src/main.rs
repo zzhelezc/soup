@@ -4,6 +4,7 @@ mod calibrated;
 mod datasheets;
 mod decode;
 mod develop;
+mod edit;
 mod film;
 mod gpu;
 mod image_file;
@@ -69,6 +70,24 @@ enum Command {
         files: Vec<PathBuf>,
         #[command(flatten)]
         options: view::Options,
+    },
+    /// Open a window to develop one photo with every setting at hand. The
+    /// print changes as the settings do, and Save keeps a full-size copy
+    /// beside the photo, printing its path. The options set where the
+    /// window starts.
+    Edit {
+        /// The photo: a RAW file, or any image macOS can read.
+        input: PathBuf,
+        /// Save copies beside this file, named after it, instead of beside
+        /// the photo.
+        #[arg(long, value_name = "FILE")]
+        save_beside: Option<PathBuf>,
+        #[command(flatten)]
+        saving: edit::Saving,
+        #[command(flatten)]
+        film: FilmArgs,
+        #[command(flatten)]
+        viewing: view::Options,
     },
     /// Magnify a small piece of the developed negative to show its grain.
     Microscope {
@@ -157,7 +176,29 @@ struct FilmArgs {
     optics: optics::Target,
 }
 
+impl FilmArgs {
+    fn settings(&self, stock: &'static stock::Stock, seed: u32, negative: Negative) -> Settings {
+        Settings {
+            stock,
+            exposure_stops: self.exposure,
+            push_stops: self.push,
+            seed,
+            frame_long_mm: self.frame,
+            clip_boost: self.clip_boost,
+            print_stops: self.print_exposure,
+            print_contrast: self.print_contrast,
+            auto_print: !self.no_auto_print,
+            printing: self.printing,
+            paper_colour: self.colour,
+            negative: negative == Negative::Save,
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    if launched_as_app() {
+        return edit::run_app();
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Develop {
@@ -175,6 +216,17 @@ fn main() -> Result<()> {
             }
         }
         Command::View { files, options } => view::run(files, options)?,
+        Command::Edit {
+            input,
+            save_beside,
+            saving,
+            film,
+            viewing,
+        } => {
+            let choices = edit::Choices::new(&film, saving, viewing)?;
+            let save_beside = save_beside.unwrap_or_else(|| input.clone());
+            edit::run(input, choices, save_beside)?;
+        }
         Command::Microscope {
             input,
             output,
@@ -270,29 +322,7 @@ fn develop_roll(
         };
         let result = develop_file(&gpu, &mut models, input, stock, film, seed, negative).and_then(|frame| {
             let started = Instant::now();
-            let illuminance = match frame.printed {
-                develop::Printing::Paper => Some(appearance::PRINT_ILLUMINANCE),
-                develop::Printing::Scanner => None,
-            };
-            let notes = image_file::Notes {
-                stock: stock.name.to_owned(),
-                printed: frame.printed,
-                illuminance,
-            };
-            image_file::write(&path, frame.width, frame.height, &frame.image, frame.colour, Some(&notes))?;
-            let mut saved = vec![path.clone()];
-            if let Some(pixels) = &frame.negative {
-                let negative_path = negative_path(&path);
-                image_file::write(
-                    &negative_path,
-                    frame.width,
-                    frame.height,
-                    pixels,
-                    image_file::ColourSpace::Srgb,
-                    None,
-                )?;
-                saved.push(negative_path);
-            }
+            let saved = image_file::save_print(&path, &frame, stock)?;
             eprintln!("  save        {:>7.2} s", started.elapsed().as_secs_f32());
             Ok(saved)
         });
@@ -335,20 +365,7 @@ fn develop_file(
         );
     }
 
-    let settings = Settings {
-        stock,
-        exposure_stops: film.exposure,
-        push_stops: film.push,
-        seed,
-        frame_long_mm: film.frame,
-        clip_boost: film.clip_boost,
-        print_stops: film.print_exposure,
-        print_contrast: film.print_contrast,
-        auto_print: !film.no_auto_print,
-        printing: film.printing,
-        paper_colour: film.colour,
-        negative: negative == Negative::Save,
-    };
+    let settings = film.settings(stock, seed, negative);
     let frame = develop::develop(gpu, models, &scene, &settings)?;
 
     eprintln!(
@@ -400,6 +417,19 @@ fn print_report(report: &Report, decoded: std::time::Duration) {
     );
 }
 
+/// Whether this is soup.app opened from Finder or by another app, such as
+/// Lightroom Classic's Edit In: the program inside an app bundle, given no
+/// command. Photos to open then arrive as Apple events, not arguments.
+fn launched_as_app() -> bool {
+    let in_bundle = std::env::current_exe()
+        .is_ok_and(|program| program.to_string_lossy().contains(".app/Contents/MacOS/"));
+    // Older versions of macOS pass the process serial number as `-psn_…`.
+    let no_command = std::env::args()
+        .skip(1)
+        .all(|argument| argument.starts_with("-psn_"));
+    in_bundle && no_command
+}
+
 fn random_seed() -> u32 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -425,14 +455,6 @@ fn parse_point(text: &str) -> Result<(f32, f32), String> {
 
 /// Where the negative of the print at `print` goes: beside it, as
 /// `<print>-negative.tif`.
-fn negative_path(print: &Path) -> PathBuf {
-    let stem = print
-        .file_stem()
-        .map(|stem| stem.to_string_lossy())
-        .unwrap_or_default();
-    print.with_file_name(format!("{stem}-negative.tif"))
-}
-
 /// The input's file name with `suffix` appended, such as
 /// `R0011448-sodium500t.jpg`.
 fn default_name(input: &Path, suffix: &str, extension: &str) -> String {

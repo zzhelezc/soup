@@ -19,6 +19,25 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Added
+
+- **`soup edit`**, a window for developing one photo with every setting
+  beside it. The print follows the settings as they change, and can be
+  shown as on paper, with or without a paper border, and beside the photo
+  as decoded. **Save a copy** develops it at full size beside the photo,
+  and **Export…** saves it anywhere.
+- **soup.app** (`macos/install-app.sh`), the editor as a Mac app that Finder
+  and Lightroom Classic's **Edit In** can open photos with. **Save** replaces
+  the file it was given, as an external editor does, and the app starts
+  each photo from the settings last saved with.
+- `soup view` shows prints without their paper border when `B` is pressed.
+
+### Fixed
+
+- JPEG, TIFF and PNG files are no longer read as RAW files. Core Image's RAW
+  filter opens them too, so they lost their own white balance and were
+  given the film's.
+
 ## [0.3.0] - 2026-12-18
 
 A viewer that shows prints as they would look on paper.

@@ -9,7 +9,7 @@
 //! - `soup:Illuminance`, for paper prints, the lux of D50 the print is meant
 //!   to be seen in.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL};
@@ -23,7 +23,9 @@ use objc2_image_io::{
     kCGImageDestinationLossyCompressionQuality,
 };
 
-use crate::develop::Printing;
+use crate::appearance;
+use crate::develop::{Developed, Printing};
+use crate::stock::Stock;
 
 const NAMESPACE: &str = "https://github.com/zzhelezc/soup/xmp/1.0/";
 const PREFIX: &str = "soup";
@@ -96,6 +98,30 @@ pub fn write(
     Ok(())
 }
 
+/// Saves a developed frame's print at `path`, with soup's notes, and its
+/// negative, if it has one, beside it as `<print>-negative.tif`. Returns the
+/// paths saved, the print's first.
+pub fn save_print(path: &Path, frame: &Developed, stock: &Stock) -> Result<Vec<PathBuf>> {
+    let illuminance = match frame.printed {
+        Printing::Paper => Some(appearance::PRINT_ILLUMINANCE),
+        Printing::Scanner => None,
+    };
+    let notes = Notes {
+        stock: stock.name.to_owned(),
+        printed: frame.printed,
+        illuminance,
+    };
+    write(path, frame.width, frame.height, &frame.image, frame.colour, Some(&notes))?;
+    let mut saved = vec![path.to_owned()];
+    if let Some(pixels) = &frame.negative {
+        let stem = path.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default();
+        let negative_path = path.with_file_name(format!("{stem}-negative.tif"));
+        write(&negative_path, frame.width, frame.height, pixels, ColourSpace::Srgb, None)?;
+        saved.push(negative_path);
+    }
+    Ok(saved)
+}
+
 /// Reads soup's notes from an image's metadata, if soup made it.
 pub fn read_notes(source: &CGImageSource) -> Option<Notes> {
     // SAFETY: index 0 exists in any source that decoded; ImageIO returns
@@ -158,7 +184,7 @@ fn xmp(notes: &Notes) -> Result<CFRetained<CGMutableImageMetadata>> {
 }
 
 /// A CGImage of `pixels`, quantised to `bits` a channel, in `colour`.
-fn cg_image(width: usize, height: usize, pixels: &[f32], colour: ColourSpace, bits: usize) -> Option<CFRetained<CGImage>> {
+pub(crate) fn cg_image(width: usize, height: usize, pixels: &[f32], colour: ColourSpace, bits: usize) -> Option<CFRetained<CGImage>> {
     // SAFETY: system colour space constants, always set.
     let name = unsafe {
         match colour {
