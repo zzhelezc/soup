@@ -209,9 +209,23 @@ struct Spectra {
     material: &'static Material,
 }
 
+/// Log exposure one printer point adds to a print: the step a lab's
+/// printer lights move in.
+pub const PRINTER_POINT: f32 = 0.025;
+
+/// Points added to the red, green and blue printer lights to time a print
+/// `warmth` points warmer and `tint` points more magenta. A light exposes
+/// the print layer that forms the opposite dye, so less red light leaves
+/// less cyan and more blue light makes more yellow, as a colour timer
+/// warms a print; more green light makes more magenta.
+pub fn printer_lights(warmth: f32, tint: f32) -> [f32; 3] {
+    [-warmth, tint, warmth]
+}
+
 /// Balances the printer for `stock` on `material` and returns the
 /// kernel's tables. The stock's middle grey prints as the material's
-/// neutral grey, once `print_stops` (positive is brighter) is added to it.
+/// neutral grey, once `print_stops` (positive is brighter) is added to it,
+/// and then `lights` printer points to its red, green and blue lights.
 /// `contrast` multiplies the print's slope.
 #[allow(clippy::too_many_arguments)]
 pub fn print_params(
@@ -219,6 +233,7 @@ pub fn print_params(
     stock: &Stock,
     curves: &Curves,
     print_stops: f32,
+    lights: [f32; 3],
     contrast: f32,
     colour: ColourSpace,
     width: usize,
@@ -253,7 +268,9 @@ pub fn print_params(
     let print_midpoint = [0, 1, 2].map(|layer| {
         let fraction = neutral[layer] / print_range[layer];
         let logit = (fraction / (1.0 - fraction)).ln();
-        grey_exposure[layer] - logit / print_slope + print_offset
+        // More light through a layer's filter exposes it as if its curve
+        // started lower.
+        grey_exposure[layer] - logit / print_slope + print_offset - PRINTER_POINT * lights[layer]
     });
 
     PrintParams {
@@ -853,7 +870,7 @@ mod tests {
     fn check_grey_scale(material: &'static Material) {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
-        let params = print_params(material, stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+        let params = one_pixel_params(material, &curves, 0.0, [0.0; 3]);
         for stops in [-4.0f32, -2.0, 0.0, 2.0, 4.0] {
             let rgb = print_pixel(
                 material,
@@ -896,7 +913,7 @@ mod tests {
         // How many times brighter a stop over grey prints than a stop
         // under, in green.
         let contrast = |material: &'static Material| {
-            let params = print_params(material, stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+            let params = one_pixel_params(material, &curves, 0.0, [0.0; 3]);
             let over = print_pixel(material, &params, layer_densities(&curves, GREY * 2.0))[1];
             let under = print_pixel(material, &params, layer_densities(&curves, GREY / 2.0))[1];
             over / under
@@ -912,8 +929,8 @@ mod tests {
     fn a_brighter_print_exposure_prints_lighter() {
         let stock = portra400();
         let curves = Curves::measure(stock, crate::film::development_time(0.0));
-        let normal = print_params(&PAPER, stock, &curves, 0.0, 1.0, ColourSpace::DisplayP3, 1, 1);
-        let brighter = print_params(&PAPER, stock, &curves, 1.0, 1.0, ColourSpace::DisplayP3, 1, 1);
+        let normal = one_pixel_params(&PAPER, &curves, 0.0, [0.0; 3]);
+        let brighter = one_pixel_params(&PAPER, &curves, 1.0, [0.0; 3]);
         let grey = layer_densities(&curves, GREY);
         let half_grey = layer_densities(&curves, GREY / 2.0);
         // A stop more at the printer gives the print of a stop more at the
@@ -921,6 +938,59 @@ mod tests {
         let printed = print_pixel(&PAPER, &brighter, half_grey)[1];
         let expected = print_pixel(&PAPER, &normal, grey)[1];
         assert!((printed - expected).abs() < 0.01, "{printed} against {expected}");
+    }
+
+    /// The print stage's tables for printing portra400 on `material`, for
+    /// one pixel in Display P3.
+    fn one_pixel_params(
+        material: &'static Material,
+        curves: &Curves,
+        print_stops: f32,
+        lights: [f32; 3],
+    ) -> PrintParams {
+        print_params(
+            material,
+            portra400(),
+            curves,
+            print_stops,
+            lights,
+            1.0,
+            ColourSpace::DisplayP3,
+            1,
+            1,
+        )
+    }
+
+    /// Prints middle grey of portra400 on `material` with `warmth` and
+    /// `tint` printer points.
+    fn timed_grey(material: &'static Material, warmth: f32, tint: f32) -> [f32; 3] {
+        let stock = portra400();
+        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        let lights = printer_lights(warmth, tint);
+        let params = one_pixel_params(material, &curves, 0.0, lights);
+        print_pixel(material, &params, layer_densities(&curves, GREY))
+    }
+
+    fn check_timing(material: &'static Material) {
+        let [red, _, blue] = timed_grey(material, 4.0, 0.0);
+        assert!(red > 1.1 * blue, "warmer grey printed red {red}, blue {blue}");
+        let [red, _, blue] = timed_grey(material, -4.0, 0.0);
+        assert!(blue > 1.1 * red, "cooler grey printed red {red}, blue {blue}");
+        let [red, green, blue] = timed_grey(material, 0.0, 4.0);
+        assert!(
+            green < 0.9 * red.min(blue),
+            "more magenta grey printed {red}, {green}, {blue}"
+        );
+    }
+
+    #[test]
+    fn printer_lights_time_a_paper_print() {
+        check_timing(&PAPER);
+    }
+
+    #[test]
+    fn printer_lights_time_a_film_print() {
+        check_timing(&FILM);
     }
 
     #[test]
@@ -948,11 +1018,13 @@ mod tests {
                 [cyan * 1.2, magenta, yellow * 0.8]
             })
             .collect();
+        // Printer lights move the curves, which the GPU should follow too.
         let params = print_params(
             material,
             stock,
             &curves,
             0.0,
+            [-2.0, 1.0, 3.0],
             1.0,
             ColourSpace::DisplayP3,
             pixels.len(),

@@ -35,6 +35,9 @@ pub enum Log {
     Logc4,
     /// Canon Log 3 with Cinema Gamut.
     Clog3,
+    /// Fujifilm F-Log with F-Gamut (Rec.2020 primaries), the log of
+    /// Fujifilm's cameras before F-Log2, such as the X-T2, X-T3 and X-T4.
+    Flog,
     /// Fujifilm F-Log2 with F-Gamut (Rec.2020 primaries).
     Flog2,
     /// Nikon N-Log with Rec.2020 primaries.
@@ -56,6 +59,7 @@ pub enum Curve {
     Logc3,
     Logc4,
     Clog3,
+    Flog,
     Flog2,
     Nlog,
     /// The Rec.709 camera curve (BT.709's OETF), which ordinary video uses.
@@ -102,6 +106,7 @@ impl Log {
             Log::Logc3 => (Curve::Logc3, Gamut::ArriWideGamut3),
             Log::Logc4 => (Curve::Logc4, Gamut::ArriWideGamut4),
             Log::Clog3 => (Curve::Clog3, Gamut::CinemaGamut),
+            Log::Flog => (Curve::Flog, Gamut::Rec2020),
             Log::Flog2 => (Curve::Flog2, Gamut::Rec2020),
             Log::Nlog => (Curve::Nlog, Gamut::Rec2020),
         };
@@ -119,6 +124,7 @@ impl Footage {
             Curve::Logc3 => "LogC3",
             Curve::Logc4 => "LogC4",
             Curve::Clog3 => "Canon Log 3",
+            Curve::Flog => "F-Log",
             Curve::Flog2 => "F-Log2",
             Curve::Nlog => "N-Log",
             Curve::Rec709 => "Rec.709",
@@ -171,6 +177,7 @@ impl Curve {
             Curve::Logc3 => logc3(code),
             Curve::Logc4 => logc4(code),
             Curve::Clog3 => clog3(code),
+            Curve::Flog => flog(code),
             Curve::Flog2 => flog2(code),
             Curve::Nlog => nlog(code),
             Curve::Rec709 => rec709(signal),
@@ -303,6 +310,14 @@ fn clog3(code: f64) -> f64 {
     canon * 0.9
 }
 
+fn flog(code: f64) -> f64 {
+    if code < 0.100537775223865 {
+        (code - 0.092864) / 8.735631
+    } else {
+        (10f64.powf((code - 0.790453) / 0.344676) - 0.009468) / 0.555556
+    }
+}
+
 fn flog2(code: f64) -> f64 {
     if code < 0.100686685370811 {
         (code - 0.092864) / 8.799461
@@ -385,6 +400,21 @@ mod tests {
     #[test]
     fn clog3_grey() {
         grey_at_code(Curve::Clog3, 0.3433894);
+    }
+
+    #[test]
+    fn flog_grey() {
+        // Fujifilm's F-Log data sheet puts 18% grey at code value 470.
+        grey_at_code(Curve::Flog, 470.0 / 1023.0);
+    }
+
+    #[test]
+    fn flog_black_and_white() {
+        // And 0% black at 95 and 90% white at 705, in a full-range file.
+        let black = Curve::Flog.decode(95.0 / 1023.0, Levels::Full);
+        let white = Curve::Flog.decode(705.0 / 1023.0, Levels::Full);
+        assert!(black.abs() < 0.001, "black: {black}");
+        assert!((white - 0.9).abs() < 0.005, "white: {white}");
     }
 
     #[test]

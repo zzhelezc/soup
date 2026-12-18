@@ -194,6 +194,16 @@ struct FilmArgs {
     /// Contrast of the print, 1 for normal.
     #[arg(long, default_value_t = 1.0)]
     print_contrast: f32,
+    /// Printer points to time the print warmer, or cooler if negative:
+    /// each takes a point off the printer's red light and adds one to its
+    /// blue, as a lab's colour timer does. A point is 0.025 log exposure;
+    /// a few make a clear difference.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    warmth: f32,
+    /// Printer points to time the print more magenta, or greener if
+    /// negative, through the printer's green light.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    tint: f32,
     /// Print at the exposure given, without the printer or scanner metering
     /// the negative and correcting the print the way a lab does.
     #[arg(long)]
@@ -250,6 +260,8 @@ impl FilmArgs {
             clip_boost: self.clip_boost,
             print_stops: self.print_exposure,
             print_contrast: self.print_contrast,
+            warmth: self.warmth,
+            tint: self.tint,
             auto_print: !self.no_auto_print,
             printing: self.printing.unwrap_or(printing),
             paper_colour: self.colour,

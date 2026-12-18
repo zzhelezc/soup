@@ -1621,6 +1621,8 @@ pub(crate) mod tests {
             clip_boost: 4.0,
             print_stops: 0.0,
             print_contrast: 1.0,
+            warmth: 0.0,
+            tint: 0.0,
             auto_print: true,
             printing: develop::Printing::Scanner,
             paper_colour: ColourSpace::Srgb,

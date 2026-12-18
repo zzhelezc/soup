@@ -19,6 +19,15 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Added
+
+- `--log flog` reads Fujifilm F-Log, the log of the X-T2, X-T3 and X-T4
+  and other Fujifilm cameras before F-Log2.
+- `--warmth` and `--tint` time a print's colour with the printer's red,
+  green and blue lights, in printer points, as a lab's colour timer does;
+  a scan shifts its channels as far. **Warmth** and **Tint** in
+  `soup edit` do the same.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

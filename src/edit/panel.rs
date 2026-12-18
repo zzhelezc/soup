@@ -83,6 +83,8 @@ pub(super) struct Controls {
     printing: Retained<NSPopUpButton>,
     print_exposure: Slider,
     print_contrast: Slider,
+    warmth: Slider,
+    tint: Slider,
     auto_print: Retained<NSButton>,
     colour: Retained<NSPopUpButton>,
     /// How much a clip's frames weave and flicker; photos have neither.
@@ -210,6 +212,20 @@ impl Controls {
             settings.print_contrast,
             defaults.print_contrast,
         );
+        let warmth = layout.slider(
+            "Warmth",
+            Range::new(-8.0, 8.0, 1.0),
+            Unit::Points,
+            settings.warmth,
+            defaults.warmth,
+        );
+        let tint = layout.slider(
+            "Tint",
+            Range::new(-8.0, 8.0, 1.0),
+            Unit::Points,
+            settings.tint,
+            defaults.tint,
+        );
         let metering = match medium {
             Medium::Photo => "The lab meters each frame",
             Medium::Video => "The lab meters the frame on screen",
@@ -292,6 +308,8 @@ impl Controls {
             printing,
             print_exposure,
             print_contrast,
+            warmth,
+            tint,
             auto_print,
             colour,
             weave,
@@ -323,6 +341,8 @@ impl Controls {
             &self.push,
             &self.print_exposure,
             &self.print_contrast,
+            &self.warmth,
+            &self.tint,
             &self.clip_boost,
         ];
         sliders.extend(self.weave.as_ref());
@@ -350,6 +370,8 @@ impl Controls {
         settings.printing = PRINTINGS[selected(&self.printing)].1;
         settings.print_stops = self.print_exposure.read();
         settings.print_contrast = self.print_contrast.read();
+        settings.warmth = self.warmth.read();
+        settings.tint = self.tint.read();
         settings.auto_print = is_on(&self.auto_print);
         settings.paper_colour = if selected(&self.colour) == 1 {
             ColourSpace::Srgb
@@ -391,6 +413,8 @@ impl Controls {
             .selectItemAtIndex(printing_index(settings.printing) as isize);
         self.print_exposure.set(settings.print_stops as f64);
         self.print_contrast.set(settings.print_contrast as f64);
+        self.warmth.set(settings.warmth as f64);
+        self.tint.set(settings.tint as f64);
         set_on(&self.auto_print, settings.auto_print);
         self.colour
             .selectItemAtIndex(isize::from(settings.paper_colour == ColourSpace::Srgb));
@@ -430,6 +454,9 @@ impl Controls {
         // A clip is always saved as Rec.709 ProRes, without its negative.
         let photo = self.medium == Medium::Photo;
         self.printing.setEnabled(colour_negative);
+        // A black-and-white negative has no colours to time.
+        self.warmth.slider.setEnabled(colour_negative);
+        self.tint.slider.setEnabled(colour_negative);
         self.colour.setEnabled(printed && photo);
         self.format.setEnabled(photo);
         self.negative.setEnabled(photo);
@@ -580,6 +607,8 @@ enum Unit {
     Stops,
     /// A multiple, such as of contrast.
     Times,
+    /// Printer points, which time a print's colour.
+    Points,
 }
 
 /// A slider's range and the steps it snaps to.
@@ -602,6 +631,7 @@ impl Slider {
         let text = match self.unit {
             Unit::Stops => format!("{value:+.1} stops"),
             Unit::Times => format!("{value:.2}×"),
+            Unit::Points => format!("{value:+.0} points"),
         };
         self.value.setStringValue(&NSString::from_str(&text));
         value as f32

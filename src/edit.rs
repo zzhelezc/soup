@@ -945,6 +945,8 @@ fn develop_key(settings: &Settings, white: White) -> String {
         clip_boost,
         print_stops,
         print_contrast,
+        warmth,
+        tint,
         auto_print,
         printing,
         paper_colour: _,
@@ -955,7 +957,7 @@ fn develop_key(settings: &Settings, white: White) -> String {
     // The colour space and the negative are left out: previews are always
     // Display P3, and the worker decides whether to develop the negative.
     format!(
-        "{} {exposure_stops} {push_stops} {seed} {frame_long_mm} {clip_boost} {print_stops} {print_contrast} \
+        "{} {exposure_stops} {push_stops} {seed} {frame_long_mm} {clip_boost} {print_stops} {print_contrast} {warmth} {tint} \
          {auto_print} {printing:?} {white:?} {weave} {flicker}",
         stock.name
     )

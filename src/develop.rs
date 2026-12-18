@@ -57,6 +57,13 @@ pub struct Settings {
     pub print_stops: f32,
     /// Multiplier on the print curve's contrast.
     pub print_contrast: f32,
+    /// Printer points that time the print warmer (positive) or cooler, by
+    /// taking light off the printer's red light and adding it to the blue.
+    /// A scanner shifts its channels as far.
+    pub warmth: f32,
+    /// Printer points that time the print more magenta (positive) or more
+    /// green, by adding to the printer's green light.
+    pub tint: f32,
     /// Whether the scanner or printer meters the negative and corrects the
     /// print exposure, as labs do frame by frame.
     pub auto_print: bool,
@@ -513,7 +520,12 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
 
     let output = gpu.floats(pixels * 4)?;
     let print_stops = settings.print_stops + report.print_correction_stops;
-    let scan = scan_params(stock, &curves, settings, print_stops, width, height);
+    // A black-and-white negative has no colours to time.
+    let lights = match stock.kind {
+        Kind::ColourNegative => print::printer_lights(settings.warmth, settings.tint),
+        Kind::BlackAndWhite => [0.0; 3],
+    };
+    let scan = scan_params(stock, &curves, settings, print_stops, lights, width, height);
     let printed = match (settings.printing, stock.kind) {
         (Printing::Paper, Kind::ColourNegative) => Printing::Paper,
         (Printing::Film, Kind::ColourNegative) => Printing::Film,
@@ -531,6 +543,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
                 stock,
                 &curves,
                 print_stops,
+                lights,
                 settings.print_contrast,
                 settings.paper_colour,
                 width,
@@ -703,12 +716,14 @@ fn gaussian_weights(sigma: f32) -> Vec<f32> {
 
 /// Finds where middle grey lands on each scanner channel and how steep the
 /// negative is there, so the scan can balance and invert it the way a lab
-/// scanner set up for the stock would.
+/// scanner set up for the stock would. `lights` are printer points, which
+/// the scanner turns into a shift of each channel.
 fn scan_params(
     stock: &Stock,
     curves: &Curves,
     settings: &Settings,
     print_stops: f32,
+    lights: [f32; 3],
     width: usize,
     height: usize,
 ) -> ScanParams {
@@ -758,6 +773,14 @@ fn scan_params(
     let print_contrast = (film_gamma / REFERENCE_GAMMA).sqrt();
     for channel in &mut gamma {
         *channel /= print_contrast;
+    }
+    // A printer point moves a print's exposure by `PRINTER_POINT`, which
+    // is that much over the negative's gamma at the camera. The scanner
+    // moves each channel by as much, darker for more light, as a print
+    // would get.
+    for channel in 0..3 {
+        let shift = print::PRINTER_POINT * lights[channel] / REFERENCE_GAMMA;
+        grey_density[channel] += shift * gamma[channel];
     }
 
     ScanParams {
@@ -818,6 +841,8 @@ mod tests {
             clip_boost: 1.0,
             print_stops: 0.0,
             print_contrast: 1.0,
+            warmth: 0.0,
+            tint: 0.0,
             auto_print: false,
             printing: Printing::Scanner,
             paper_colour: ColourSpace::DisplayP3,
@@ -900,6 +925,37 @@ mod tests {
         assert!(
             bright < grey * 0.8,
             "grey lets through {grey}, bright lets through {bright}"
+        );
+    }
+
+    #[test]
+    fn printer_lights_warm_a_scan() {
+        let gpu = Gpu::open().expect("open GPU");
+        let mut models = Models::new(Target::Cpu);
+        let stock = stock::by_name("portra400").expect("portra400 exists");
+        // The red over the blue of the grey half of the scan.
+        let mut red_over_blue = |warmth: f32| {
+            let settings = Settings {
+                warmth,
+                negative: false,
+                ..settings(stock)
+            };
+            let frame = develop(&gpu, &mut models, &test_scene(), &settings).expect("develop");
+            let (mut red, mut blue) = (0.0, 0.0);
+            for y in 0..frame.height {
+                for x in 0..frame.width / 2 {
+                    let pixel = (y * frame.width + x) * 4;
+                    red += frame.image[pixel];
+                    blue += frame.image[pixel + 2];
+                }
+            }
+            red / blue
+        };
+        let neutral = red_over_blue(0.0);
+        let warmer = red_over_blue(4.0);
+        assert!(
+            warmer > 1.1 * neutral,
+            "red over blue went from {neutral} to {warmer}"
         );
     }
 

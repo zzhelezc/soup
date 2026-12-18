@@ -76,6 +76,7 @@ soup develop in.dng -o out.tif                # 16-bit TIFF
 soup develop in.dng --negative                # also save the negative
 soup develop in.dng --print scanner           # invert like a lab scanner instead
 soup develop in.dng --print film              # print on cinema print film
+soup develop in.dng --warmth 2 --tint -1      # time the print warmer and greener
 soup develop in.dng --colour srgb             # save the print in sRGB, not Display P3
 soup develop in.dng --view                    # open the print in the viewer
 soup edit in.dng                              # change settings and watch the print
@@ -146,6 +147,24 @@ clips.
 it sets the black point on the film's fog, balances the channels and prints
 through a paper-like curve. Black-and-white film prints the same way with
 any setting.
+
+A lab times a print's colour with the printer's red, green and blue lights,
+in printer points of 0.025 log exposure each. More light through one makes
+more of the opposite dye: more red light gives more cyan, more green more
+magenta, more blue more yellow. `--warmth` and `--tint` move the lights
+as a colour timer would:
+
+- `--warmth 2` takes two points off the red light and adds two to the
+  blue, for less cyan and more yellow: a warmer print. A negative number
+  cools it.
+- `--tint 1` adds a point to the green light, for more magenta. A negative
+  number makes the print greener.
+
+A point shows more on print film than on paper, because print film is
+more contrasty: on film, two or three points warm an overcast day
+noticeably and six turn it nearly sepia. The scanner shifts its channels
+as far as a print would move. The lab's metering corrects only the
+brightness, so timing survives it, and black-and-white film ignores both.
 
 Where the data comes from:
 
@@ -491,6 +510,7 @@ cameras' log footage looks like Rec.709 to macOS, so name its format with
 | `logc3` | ARRI LogC3, EI 800 | ARRI Wide Gamut 3 |
 | `logc4` | ARRI LogC4 | ARRI Wide Gamut 4 |
 | `clog3` | Canon Log 3 | Cinema Gamut |
+| `flog` | Fujifilm F-Log | F-Gamut (Rec.2020) |
 | `flog2` | Fujifilm F-Log2 | F-Gamut (Rec.2020) |
 | `nlog` | Nikon N-Log | Rec.2020 |
 
@@ -523,7 +543,9 @@ ticked. To render part of the clip, drag to its first frame and click
 goes back to every frame. Under the time, the timeline says what a render
 will hold. The status line shows the progress and the time left, and **Stop**
 ends the render and deletes the unfinished movie. The window keeps
-responding while it renders. **Gate weave** and **Flicker**, under
+responding while it renders. **Warmth** and **Tint**, under **Print**,
+time the colour as `--warmth` and `--tint` do, for photos and clips alike.
+**Gate weave** and **Flicker**, under
 **Motion**, set `--weave` and `--flicker`; the preview shows each frame
 moved as it will be in the render.
 
