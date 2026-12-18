@@ -19,6 +19,8 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
 ### Added
 
 - `--print film` prints onto cinema print film modelled on Kodak Vision
@@ -173,6 +175,7 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.6.0]: #060---2026-12-18
 [0.5.0]: #050---2026-12-18
 [0.4.0]: #040---2026-12-18
 [0.3.0]: #030---2026-12-18
