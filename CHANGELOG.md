@@ -19,6 +19,14 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Changed
+
+- Clips on small frames develop only as finely as the film and scanner
+  resolve, then scale up to the clip's size: on a 4K clip, Super 8 renders
+  about three times as fast and Super 16 one and a half times, with the
+  same grain. Weave moves frames with a cubic instead of a straight-line
+  blend, so a frame moved half a pixel stays as sharp as any other.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

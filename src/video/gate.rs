@@ -71,34 +71,109 @@ pub fn weave(settings: &Settings, index: u64, width: usize, height: usize) -> Of
     }
 }
 
-/// `image`, rows of RGBA `width` by `height`, moved by `offset` pixels.
-/// The pixels along each edge are repeated into the gap the move opens,
-/// standing in for the picture beyond the projector's aperture, which a
-/// real print has.
-pub fn shifted(image: &[f32], width: usize, height: usize, offset: Offset) -> Vec<f32> {
-    // Each pixel is read from `offset` back, between four pixels, with the
-    // same weights everywhere.
-    let from_x = -f64::from(offset.x);
-    let from_y = -f64::from(offset.y);
-    let (whole_x, whole_y) = (from_x.floor(), from_y.floor());
-    let (part_x, part_y) = ((from_x - whole_x) as f32, (from_y - whole_y) as f32);
-    let column = |x: usize, step: i64| (x as i64 + whole_x as i64 + step).clamp(0, width as i64 - 1) as usize;
-    let row = |y: usize, step: i64| (y as i64 + whole_y as i64 + step).clamp(0, height as i64 - 1) as usize;
+/// The width and height of a frame, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Size {
+    pub width: usize,
+    pub height: usize,
+}
 
-    let mut moved = vec![0.0f32; image.len()];
-    for (y, out_row) in moved.chunks_exact_mut(width * 4).enumerate() {
-        let (top, bottom) = (row(y, 0) * width, row(y, 1) * width);
-        for (x, pixel) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (left, right) = (column(x, 0), column(x, 1));
-            for (channel, value) in pixel.iter_mut().enumerate() {
-                let at = |row_start: usize, x: usize| image[(row_start + x) * 4 + channel];
-                let upper = at(top, left) + part_x * (at(top, right) - at(top, left));
-                let lower = at(bottom, left) + part_x * (at(bottom, right) - at(bottom, left));
-                *value = upper + part_y * (lower - upper);
-            }
+/// `image`, rows of RGBA of size `from`, scaled to `to` and moved by
+/// `offset` pixels of `to`. The pixels along each edge are repeated into
+/// the gap a move opens, standing in for the picture beyond the
+/// projector's aperture, which a real print has.
+///
+/// The image is resampled with Catmull-Rom's cubic, row by row and then
+/// column by column. Unlike a straight line between neighbours, it keeps
+/// a frame moved half a pixel as sharp as one moved a whole pixel, so the
+/// sharpness doesn't flicker with the weave.
+pub fn projected(image: &[f32], from: Size, to: Size, offset: Offset) -> Vec<f32> {
+    let columns = taps(from.width, to.width, offset.x);
+    let rows = taps(from.height, to.height, offset.y);
+
+    // Across first: each row of `from`, `to.width` wide.
+    let mut across = vec![0.0f32; from.height * to.width * 4];
+    let threads = crate::video::threads();
+    let rows_per_thread = from.height.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk, out) in across.chunks_mut(rows_per_thread * to.width * 4).enumerate() {
+            let columns = &columns;
+            scope.spawn(move || {
+                for (row_in_chunk, out_row) in out.chunks_exact_mut(to.width * 4).enumerate() {
+                    let y = chunk * rows_per_thread + row_in_chunk;
+                    let source = &image[y * from.width * 4..(y + 1) * from.width * 4];
+                    for (pixel, tap) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+                        for (channel, value) in pixel.iter_mut().enumerate() {
+                            *value = (0..4)
+                                .map(|i| tap.weights[i] * source[tap.indices[i] * 4 + channel])
+                                .sum();
+                        }
+                    }
+                }
+            });
         }
-    }
-    moved
+    });
+
+    // Then down: each row of the result from four rows of `across`.
+    let mut projected = vec![0.0f32; to.height * to.width * 4];
+    let row_length = to.width * 4;
+    let rows_per_thread = to.height.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk, out) in projected.chunks_mut(rows_per_thread * row_length).enumerate() {
+            let (rows, across) = (&rows, &across);
+            scope.spawn(move || {
+                for (row_in_chunk, out_row) in out.chunks_exact_mut(row_length).enumerate() {
+                    let tap = &rows[chunk * rows_per_thread + row_in_chunk];
+                    let sources = tap
+                        .indices
+                        .map(|row| &across[row * row_length..(row + 1) * row_length]);
+                    for (x, value) in out_row.iter_mut().enumerate() {
+                        *value = (0..4).map(|i| tap.weights[i] * sources[i][x]).sum();
+                    }
+                }
+            });
+        }
+    });
+    projected
+}
+
+/// The four pixels of a row or column `from` long that one pixel of
+/// `to` is read from, and their weights.
+struct Tap {
+    indices: [usize; 4],
+    weights: [f32; 4],
+}
+
+/// The taps for each pixel of a row or column `to` long, read from one
+/// `from` long and moved by `offset` pixels of `to`.
+fn taps(from: usize, to: usize, offset: f32) -> Vec<Tap> {
+    let scale = from as f64 / to as f64;
+    (0..to)
+        .map(|x| {
+            // The centre of pixel `x`, before the move, in `from`'s pixels.
+            let position = (x as f64 + 0.5 - f64::from(offset)) * scale - 0.5;
+            let first = position.floor();
+            let t = (position - first) as f32;
+            let index = |step: i64| (first as i64 + step).clamp(0, from as i64 - 1) as usize;
+            Tap {
+                indices: [index(-1), index(0), index(1), index(2)],
+                weights: catmull_rom(t),
+            }
+        })
+        .collect()
+}
+
+/// Catmull-Rom's weights for the four pixels around a point `t` of the
+/// way from the second to the third.
+fn catmull_rom(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        0.5 * (-t3 + 2.0 * t2 - t),
+        0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+        0.5 * (-3.0 * t3 + 4.0 * t2 + t),
+        0.5 * (t3 - t2),
+    ]
 }
 
 /// A random displacement with a mean of 0 and a variance of 1 for frame
@@ -227,22 +302,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_whole_pixel_shift_moves_the_picture() {
-        // A 3 by 2 picture whose pixels are numbered.
-        let image: Vec<f32> = (0..6).flat_map(|n| [n as f32; 4]).collect();
-        let moved = shifted(&image, 3, 2, Offset { x: 1.0, y: 0.0 });
-        let reds: Vec<f32> = moved.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect();
-        // Each row moves right a pixel, and its first pixel repeats.
-        assert_eq!(reds, [0.0, 0.0, 1.0, 3.0, 3.0, 4.0]);
+    /// A picture `width` by `height` whose pixels are their column number
+    /// in every channel.
+    fn columns(width: usize, height: usize) -> Vec<f32> {
+        (0..height)
+            .flat_map(|_| (0..width).flat_map(|x| [x as f32; 4]))
+            .collect()
+    }
+
+    /// The red of each pixel of the first row of `image`.
+    fn first_row(image: &[f32], width: usize) -> Vec<f32> {
+        image[..width * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect()
     }
 
     #[test]
-    fn a_half_pixel_shift_blends_neighbours() {
-        let image: Vec<f32> = (0..6).flat_map(|n| [n as f32; 4]).collect();
-        let moved = shifted(&image, 3, 2, Offset { x: 0.0, y: -0.5 });
-        let reds: Vec<f32> = moved.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect();
-        // Moving up half a pixel, the top row is half way to the one below.
-        assert_eq!(reds, [1.5, 2.5, 3.5, 3.0, 4.0, 5.0]);
+    fn a_whole_pixel_move_moves_the_picture() {
+        let size = Size { width: 4, height: 2 };
+        let moved = projected(&columns(4, 2), size, size, Offset { x: 1.0, y: 0.0 });
+        // Each row moves right a pixel, and its first pixel repeats.
+        assert_eq!(first_row(&moved, 4), [0.0, 0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_half_pixel_move_lands_between_pixels() {
+        let size = Size { width: 8, height: 2 };
+        let moved = projected(&columns(8, 2), size, size, Offset { x: 0.5, y: 0.0 });
+        // Away from the edges, each pixel shows the picture half a pixel to
+        // its left.
+        for (x, red) in first_row(&moved, 8).into_iter().enumerate().take(6).skip(2) {
+            assert!((red - (x as f32 - 0.5)).abs() < 1e-5, "pixel {x} is {red}");
+        }
+    }
+
+    #[test]
+    fn scaling_up_keeps_the_picture_in_place() {
+        let from = Size { width: 8, height: 4 };
+        let to = Size { width: 16, height: 8 };
+        let scaled = projected(&columns(8, 4), from, to, Offset { x: 0.0, y: 0.0 });
+        // Pixel x of the larger picture covers half of pixel x / 2 of the
+        // smaller one, so its centre is at (x + 0.5) / 2 - 0.5 there.
+        for (x, red) in first_row(&scaled, 16).into_iter().enumerate().take(12).skip(4) {
+            let expected = (x as f32 + 0.5) / 2.0 - 0.5;
+            assert!(
+                (red - expected).abs() < 1e-5,
+                "pixel {x} is {red}, not {expected}"
+            );
+        }
+        assert_eq!(scaled.len(), 16 * 8 * 4);
     }
 }

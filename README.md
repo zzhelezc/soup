@@ -472,6 +472,15 @@ The film is Super 35 unless `--frame` says otherwise: 24.89 mm on its long
 side, the frame of most cinema cameras. `--frame 12.52` is Super 16 and
 `--frame 5.79` Super 8, each with coarser grain.
 
+A small frame can't hold a 4K picture's detail. Each stock's sheet gives
+how far its dye clouds, its emulsion and a scanner spread the picture,
+about 4 µm for Vision3, and pixels finer than that hold nothing more. So
+soup develops each frame no finer than that, about 1,400 pixels across for
+Super 8 and 2,900 for Super 16, and then scales the print back up to the
+clip's size, with the same grain and detail. On a 4K clip, Super 8 renders
+about three times as fast and Super 16 one and a half times; Super 35 at
+4K is already coarser than the spread and develops at full size.
+
 Film never holds quite still. Each frame weaves a little as the film moves
 in the gates of the camera, the printer and the projector: partly a slow
 drift as it wanders against the gate's edge guide, partly a jump from one

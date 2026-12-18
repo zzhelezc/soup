@@ -9,6 +9,7 @@
 mod footage;
 pub mod gate;
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -732,6 +733,17 @@ pub enum Rendered {
     Stopped,
 }
 
+/// The longest side, in pixels, that `clip`'s frames are developed at
+/// with `settings`: the clip's own, or fewer where its pixels would be
+/// finer than the stock's scan spread, the blur its dye clouds, emulsion
+/// and a scanner give the picture together. Finer pixels hold no more of
+/// the film's detail or grain, so a small frame such as Super 8 develops
+/// much faster at this size and is scaled back up for the same picture.
+pub fn developed_longest(clip: &Clip, settings: &Settings) -> usize {
+    let resolved = settings.frame_long_mm * 1000.0 / settings.stock.scan_spread_um;
+    (resolved.ceil() as usize).min(clip.width.max(clip.height))
+}
+
 /// Develops the frames of `clip` in `span` with `settings` and saves them
 /// at `path` as ProRes 422 HQ, with their sound. Each frame gets its own
 /// crystals: the seed counts up from `settings.seed` with the frame
@@ -755,15 +767,28 @@ pub fn render(
 
     let source = Source { clip, span };
     let mut writer = Writer::create(path, clip.width, clip.height, Some(source))?;
+    let output = gate::Size {
+        width: clip.width,
+        height: clip.height,
+    };
+    let longest = developed_longest(clip, &settings);
     let mut done = 0;
     for frame in clip.frames_of(span)? {
         let frame = frame?;
         let frame_settings = gate::frame_settings(&settings, frame.index);
-        let developed = develop::develop(gpu, models, &frame.scene, &frame_settings)?;
-        let (width, height) = (developed.width, developed.height);
-        let offset = gate::weave(&settings, frame.index, width, height);
-        let print = gate::shifted(&developed.image, width, height, offset);
-        writer.append(&print, width, height, frame.time)?;
+        let scene = if longest < clip.width.max(clip.height) {
+            Cow::Owned(frame.scene.downsampled(longest))
+        } else {
+            Cow::Borrowed(&frame.scene)
+        };
+        let developed = develop::develop(gpu, models, &scene, &frame_settings)?;
+        let developed_size = gate::Size {
+            width: developed.width,
+            height: developed.height,
+        };
+        let offset = gate::weave(&settings, frame.index, output.width, output.height);
+        let print = gate::projected(&developed.image, developed_size, output, offset);
+        writer.append(&print, output.width, output.height, frame.time)?;
         done += 1;
         let report = Progress {
             done,
@@ -1386,7 +1411,7 @@ fn turned(pixels: Vec<f32>, width: usize, height: usize, turns: u32) -> (Vec<f32
     (turned, new_width, new_height)
 }
 
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |threads| threads.get())
 }
 

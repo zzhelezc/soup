@@ -406,7 +406,11 @@ impl Developer {
         let mut developed = develop::develop(&self.gpu, &mut self.models, &scene, &frame_settings)?;
         let offset = gate::weave(&settings, frame, developed.width, developed.height);
         if offset != (gate::Offset { x: 0.0, y: 0.0 }) {
-            developed.image = gate::shifted(&developed.image, developed.width, developed.height, offset);
+            let size = gate::Size {
+                width: developed.width,
+                height: developed.height,
+            };
+            developed.image = gate::projected(&developed.image, size, size, offset);
         }
         let frame = Rc::new(developed);
         self.developed.push((made_for, frame.clone()));

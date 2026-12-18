@@ -551,6 +551,14 @@ fn develop_clip(
             (span.last + 1) as f64 / clip.frame_rate,
         );
     }
+    let longest = video::developed_longest(&clip, &settings);
+    if longest < clip.width.max(clip.height) {
+        eprintln!(
+            "  develop     at {longest} pixels on the long side, as fine as the film and scanner \
+             resolve, then scaled to {}x{}",
+            clip.width, clip.height
+        );
+    }
     let middle = (span.first + span.last) as f64 / 2.0 / clip.frame_rate;
     let at = clips.meter_at.unwrap_or(middle);
     let printing = video::lock_print(gpu, models, &clip, &settings, at)?;
