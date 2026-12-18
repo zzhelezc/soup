@@ -74,7 +74,13 @@ pub fn write(
 
     let image = cg_image(width, height, pixels, colour, bits)
         .with_context(|| format!("could not make an image of {}x{} pixels", width, height))?;
-    let url = CFURL::from_file_path(path).with_context(|| format!("{} is not a usable path", path.display()))?;
+    // The image is written beside `path` under a hidden name and renamed
+    // into place, so a write that stops part way never leaves half a file
+    // where the image should be.
+    let name = path.file_name().with_context(|| format!("{} has no file name", path.display()))?;
+    let partial = path.with_file_name(format!(".{}.soup-{}", name.to_string_lossy(), std::process::id()));
+    let url =
+        CFURL::from_file_path(&partial).with_context(|| format!("{} is not a usable path", path.display()))?;
     // SAFETY: the type is a UTI ImageIO writes, and there are no options.
     let destination = unsafe { CGImageDestination::with_url(&url, &CFString::from_str(format), 1, None) }
         .with_context(|| format!("could not create {}", path.display()))?;
@@ -93,9 +99,10 @@ pub fn write(
     }
     // SAFETY: the destination has its one image.
     if !unsafe { destination.finalize() } {
+        let _ = std::fs::remove_file(&partial);
         bail!("could not write {}", path.display());
     }
-    Ok(())
+    std::fs::rename(&partial, path).with_context(|| format!("could not write {}", path.display()))
 }
 
 /// Saves a developed frame's print at `path`, with soup's notes, and its

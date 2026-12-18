@@ -52,7 +52,7 @@ use crate::appearance::{self, Lut, PrintRoom, Screen, Surround};
 use crate::develop::Printing;
 use crate::image_file::{self, Notes};
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub struct Options {
     /// Light on the print, in lux of D50. Defaults to what the print's file
     /// asks for: 500 lux for soup's prints, ISO 3664's light for judging
@@ -481,6 +481,12 @@ impl Mount {
         );
     }
 
+    /// Shows the mat alone, `mat` in linear extended Display P3, for
+    /// something else to be shown on it.
+    pub(crate) fn show_mat(&self, mat: [f32; 3]) {
+        self.set(None, linear_p3(mat).as_deref());
+    }
+
     /// Shows an image as its colour profile says, on a neutral mat.
     pub(crate) fn show_as_is(&self, image: &CGImage) {
         self.set(Some(image), srgb_grey(MAT_REFLECTANCE).as_deref());
@@ -498,7 +504,7 @@ impl Mount {
 }
 
 /// A CGImage of linear extended Display P3 RGBA floats.
-fn linear_p3_image(pixels: &[f32], width: usize, height: usize) -> Option<CFRetained<CGImage>> {
+pub(crate) fn linear_p3_image(pixels: &[f32], width: usize, height: usize) -> Option<CFRetained<CGImage>> {
     // SAFETY: a system colour space constant, always set.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }))?;
     // SAFETY: f32 has no padding and any byte pattern is a valid u8, so the

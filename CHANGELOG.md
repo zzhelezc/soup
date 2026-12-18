@@ -19,10 +19,28 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- `macos/install-app.sh` writes soup's version into soup.app. It left it
-  empty, because the version line in `Cargo.toml` has a comment after it.
+- `soup edit` can show the negative instead of the print.
+- `soup edit` can compare two edits side by side, each with its own name
+  and settings. Clicking a picture shows its settings in the panel.
+
+### Changed
+
+- `soup edit` develops its preview on a thread of its own, so the window
+  keeps responding while a slider moves, and skips to the newest setting
+  when you move faster than it develops. Saves happen there too.
+- `soup edit`'s settings panel is laid out again: sliders span the panel
+  under their names, values can be typed, double-clicking a slider's name
+  resets it, and the panel scrolls in a short window. New grain, Export…
+  and Save copy sit in a bar along its bottom.
+- Images are written under a hidden name and renamed into place, so a save
+  cut short never leaves half a file.
+
+### Removed
+
+- soup.app and `macos/install-app.sh`, and with them soup as a Lightroom
+  Classic external editor. They are kept on the `soup-app` branch.
 
 ## [0.4.0] - 2026-12-18
 

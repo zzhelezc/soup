@@ -201,12 +201,12 @@ default).
 
 ## Editing
 
-`soup edit` opens one photo in a window with every setting beside it. The
-print changes as you change them. **Save a copy** (`⌘S`) develops the photo
-at full size and saves the print beside it as `<photo>-<stock>.jpg`,
+`soup edit` opens one photo in a window with every setting beside it, and
+the print changes as you change them. **Save copy** (`⌘S`) develops the
+photo at full size and saves the print beside it as `<photo>-<stock>.jpg`,
 numbered if that is taken, and **Export…** (`⇧⌘E`) saves it wherever you
-choose. You can save as many prints as you like; the window stays open
-until you close it.
+choose. You can save as many prints as you like; closing the window ends
+`soup edit`.
 
 ```bash
 soup edit R0011448.DNG
@@ -214,49 +214,43 @@ soup edit R0011448.DNG --stock gold200 --exposure 0.5   # start from these setti
 ```
 
 The preview is the photo scaled to 1600 pixels on its longer side and
-developed in full, which takes about a fifth of a second once the Neural
-Engine's models are loaded (the first takes about half a second), so it
-follows a slider as you drag. The film is still the size `--frame` says, so
-the grain in the preview looks as it will in the full print scaled to the
-same size. The crystals stay the same while you edit, so a change of
-setting doesn't also change the grain; **New grain** picks new ones.
+developed in full, on a thread of its own, so the window keeps responding
+while a slider moves. Each takes about a fifth of a second once the Neural
+Engine's models are loaded (the first takes about half a second); if you
+move faster, soup skips to the newest setting. The film is still the size
+`--frame` says, so the grain in the preview looks as it will in the full
+print scaled to the same size. The crystals stay the same while you edit, so
+a change of setting doesn't also change the grain; **New grain** picks new
+ones.
+
+Each slider shows its value above its right end. Click the value to type
+one, and double-click the slider's name to put it back to soup's default.
+The panel scrolls if the window is too short for it.
 
 Under **Preview**:
 
+- **Show** picks the print or the negative. The negative is shown on a
+  light table, as **Also save the negative** saves it.
 - **Show as on paper** shows a paper print as `soup view` does, matched to
   the screen. Untick it to see the print as its file will hold it.
 - **Paper border** puts a border of unprinted paper around a print shown as
   on paper.
-- **The photo beside it** shows the photo as decoded, before the film, on
-  the left, and the print on the right.
+- **Show the photo beside it** shows the photo as decoded, before the film,
+  on the left.
+
+To compare two edits, tick **Compare two edits** at the top of the panel.
+The window then shows two edits side by side, A on the left and B on the
+right, both starting from the settings you had. Click a picture to select
+it: it gets a ring in your accent colour, and the panel shows and changes
+its settings, so each edit has its own. Click the name under a picture to
+rename it. Save and Export save the selected edit. Untick **Compare two
+edits** to carry on with the selected edit alone.
 
 Prints are paper prints in Display P3 or sRGB, or scans, as the settings
 say, with the same metadata as `soup develop` gives. **File format** and
 **Also save the negative** (`--format` and `--negative`) set how they are
 saved. Each saved path is printed on stdout.
 
-### soup.app
-
-soup.app is the editor as a Mac app, for opening photos from Finder or
-another app. Install it with:
-
-```bash
-macos/install-app.sh            # into ~/Applications
-macos/install-app.sh /Applications
-```
-
-It opens each photo in its own window. **Save** (`⌘S`) replaces the photo it
-was given with the print, as an external editor does, so the app that asked
-sees the change. A RAW file can't be replaced, so for one Save keeps a copy
-beside it instead. **Export…** saves anywhere. The app starts each photo from
-the settings last saved or exported with, kept in
-`~/Library/Application Support/soup/editor-settings` as `soup edit`
-options, one a line.
-
-Opened by itself, it asks which photos to open; **File › Open…** (`⌘O`) opens
-more. After changing soup, run the script again to update the app.
-
-## Stocks
 ## Stocks
 
 `soup stocks` lists them all. Names ignore case and punctuation, so
@@ -447,32 +441,6 @@ The tests need a Mac with Metal and Core ML.
   the screen.
 - **The full frame blurs dye clouds and scanner optics together**
   (`scan_spread_um`), while the microscope draws each crystal's own dye cloud.
-
-## Using it from Lightroom Classic
-
-soup.app works as a Lightroom Classic external editor. Once it is installed
-(see [soup.app](#soupapp)), set it up once:
-
-1. In **Lightroom Classic › Settings › External Editing**, under
-   **Additional External Editor**, click **Choose…** and pick
-   `~/Applications/soup.app`.
-2. Set **File Format** to TIFF, **Color Space** to ProPhoto RGB and **Bit
-   Depth** to 16 bits/component, so soup gets as much of the picture as
-   Lightroom can give.
-3. Choose **Save Current Settings as New Preset…** from the **Preset** menu
-   and call it soup.
-
-Then right-click a photo and choose **Edit In › soup**. Lightroom renders
-the photo with your edits as a TIFF, adds it to the catalog stacked with
-the photo, and opens it in soup. Change the settings until the print looks
-right and click **Save**: soup replaces the TIFF with the print, and
-Lightroom updates it. To try something else, save again; to keep more than
-one version, use **Edit In** again, or **Export…**.
-
-Lightroom always gives an external editor a rendered TIFF, never the RAW
-file, so soup develops a picture Lightroom has already toned. For soup's own
-RAW decode, open the RAW file with `soup edit` or Finder's **Open With ›
-soup** instead.
 
 ## Using it from ream
 

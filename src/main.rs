@@ -196,9 +196,6 @@ impl FilmArgs {
 }
 
 fn main() -> Result<()> {
-    if launched_as_app() {
-        return edit::run_app();
-    }
     let cli = Cli::parse();
     match cli.command {
         Command::Develop {
@@ -415,19 +412,6 @@ fn print_report(report: &Report, decoded: std::time::Duration) {
         report.metered_stops,
         report.print_correction_stops
     );
-}
-
-/// Whether this is soup.app opened from Finder or by another app, such as
-/// Lightroom Classic's Edit In: the program inside an app bundle, given no
-/// command. Photos to open then arrive as Apple events, not arguments.
-fn launched_as_app() -> bool {
-    let in_bundle = std::env::current_exe()
-        .is_ok_and(|program| program.to_string_lossy().contains(".app/Contents/MacOS/"));
-    // Older versions of macOS pass the process serial number as `-psn_…`.
-    let no_command = std::env::args()
-        .skip(1)
-        .all(|argument| argument.starts_with("-psn_"));
-    in_bundle && no_command
 }
 
 fn random_seed() -> u32 {
