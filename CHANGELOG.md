@@ -19,6 +19,11 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+### Added
+
+- `soup curve --plot` draws a stock's characteristic curves as a chart in
+  the terminal, each layer in its colour.
+
 ## [0.7.2] - 2026-12-18
 
 ### Fixed

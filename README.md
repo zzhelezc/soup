@@ -85,6 +85,7 @@ soup develop a7s.mp4 --log slog3              # Sony S-Log3 footage
 soup view R0011448-portra400.jpg              # see a print as it looks on paper
 soup microscope in.dng --at 0.5,0.3           # magnify the grain
 soup curve --stock gold200 --push 2           # print a characteristic curve
+soup curve --stock vision3-250d --plot        # draw it in the terminal
 ```
 
 `soup develop --help` lists every option.
@@ -374,7 +375,9 @@ tungsten-lit rooms on `portra400` come out amber, as they would on film.
 Each colour record has three emulsions: fast with large crystals, medium, and
 slow with small crystals. Their sum gives the long straight characteristic
 curve of a negative. Nothing in the code draws that curve; `soup curve`
-measures it by developing crystals.
+measures it by developing crystals. With `--plot` it draws the curves in the
+terminal, each layer in its own colour, in braille characters with two dots
+across and four down each; `NO_COLOR` or a pipe leaves the colours out.
 
 **Crystals are counted by size class, not visited one by one.** Each
 emulsion's crystals are split into 32 equally likely sizes. For each pixel and

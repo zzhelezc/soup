@@ -10,6 +10,7 @@ mod gpu;
 mod image_file;
 mod microscope;
 mod optics;
+mod plot;
 mod print;
 mod protobuf;
 mod spectral;
@@ -17,6 +18,7 @@ mod stock;
 mod video;
 mod view;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -148,6 +150,9 @@ enum Command {
         /// Stops of push (positive) or pull (negative) development.
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         push: f32,
+        /// Draw the curves as a chart in the terminal instead of a table.
+        #[arg(long)]
+        plot: bool,
     },
 }
 
@@ -370,9 +375,9 @@ fn main() -> Result<()> {
             }
         }
         Command::Calibrate { stocks } => calibrate_stocks(&stocks)?,
-        Command::Curve { stock, push } => {
+        Command::Curve { stock, push, plot } => {
             let stock = find_stock(&stock)?;
-            print_curve(stock, push);
+            print_curve(stock, push, plot);
         }
     }
     Ok(())
@@ -752,28 +757,69 @@ fn calibrate_stocks(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn print_curve(stock: &stock::Stock, push: f32) {
+/// Prints `stock`'s characteristic curves, pushed `push` stops, as a
+/// table or, with `plot`, a chart; then each layer's gamma and fog.
+fn print_curve(stock: &stock::Stock, push: f32, plot: bool) {
     let curves = film::Curves::measure(stock, film::development_time(push));
     let layers = stock.layer_count();
+    let stops = |step: usize| film::CURVE_LOWEST_STOP + step as f32 * film::CURVE_STEP_STOPS;
 
     println!(
         "{} developed {push:+} stops; density above an unexposed frame",
         stock.name
     );
-    print!("{:>7}", "stops");
-    for layer in &stock.layers {
-        print!("  {:>8}", layer.name.split(' ').next().unwrap_or(layer.name));
-    }
-    println!();
-
-    for step in (0..film::CURVE_STEPS).step_by(4) {
-        let stops = film::CURVE_LOWEST_STOP + step as f32 * film::CURVE_STEP_STOPS;
-        print!("{stops:>+7.1}");
-        for curve in &curves.flat {
-            let fog = curve[0];
-            print!("  {:>8.3}", curve[step] - fog);
+    if plot {
+        let lines: Vec<plot::Line> = stock
+            .layers
+            .iter()
+            .zip(&curves.flat)
+            .map(|(layer, curve)| {
+                let colour = match layer.name.split('-').next() {
+                    Some("red") => plot::Colour::Red,
+                    Some("green") => plot::Colour::Green,
+                    Some("blue") => plot::Colour::Blue,
+                    _ => plot::Colour::Plain,
+                };
+                let fog = curve[0];
+                let points = (0..film::CURVE_STEPS).map(|step| (stops(step), curve[step] - fog));
+                plot::Line {
+                    name: layer.name.split(' ').next().unwrap_or(layer.name),
+                    colour,
+                    points: points.collect(),
+                }
+            })
+            .collect();
+        let highest = lines
+            .iter()
+            .flat_map(|line| line.points.iter().map(|&(_, density)| density))
+            .fold(0.0f32, f32::max);
+        let y_tick = if highest > 1.0 { 0.5 } else { 0.25 };
+        let chart = plot::Chart {
+            lines,
+            x_range: (stops(0), stops(film::CURVE_STEPS - 1)),
+            x_tick: 2.0,
+            x_label: "stops from middle grey",
+            y_top: (highest / y_tick).ceil() * y_tick,
+            y_tick,
+            width: 64,
+            height: 16,
+            coloured: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        };
+        print!("{}", chart.draw());
+    } else {
+        print!("{:>7}", "stops");
+        for layer in &stock.layers {
+            print!("  {:>8}", layer.name.split(' ').next().unwrap_or(layer.name));
         }
         println!();
+        for step in (0..film::CURVE_STEPS).step_by(4) {
+            print!("{:>+7.1}", stops(step));
+            for curve in &curves.flat {
+                let fog = curve[0];
+                print!("  {:>8.3}", curve[step] - fog);
+            }
+            println!();
+        }
     }
 
     // Gamma is the slope of the curve per decade of exposure. Colour
