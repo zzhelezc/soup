@@ -22,6 +22,7 @@ pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub expose: Pipeline,
+    pub scatter: Pipeline,
     pub downsample: Pipeline,
     pub expected_density: Pipeline,
     pub develop: Pipeline,
@@ -54,6 +55,7 @@ impl Gpu {
 
         Ok(Gpu {
             expose: pipeline("expose")?,
+            scatter: pipeline("scatter")?,
             downsample: pipeline("downsample")?,
             expected_density: pipeline("expected_density")?,
             develop: pipeline("develop")?,

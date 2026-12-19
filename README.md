@@ -86,6 +86,8 @@ soup view R0011448-portra400.jpg              # see a print as it looks on paper
 soup microscope in.dng --at 0.5,0.3           # magnify the grain
 soup curve --stock gold200 --push 2           # print a characteristic curve
 soup curve --stock vision3-250d --plot        # draw it in the terminal
+soup validate                                 # score the model against data sheets
+soup fit --stock portra400                    # fit its emulsions to the sheets' curves
 ```
 
 `soup develop --help` lists every option.
@@ -393,6 +395,103 @@ cargo run --release -- calibrate > src/calibrated.rs.new && mv src/calibrated.rs
 cargo install --path .
 ```
 
+### Validation
+
+Calibration makes a stock agree with three numbers from its sheet. `soup
+validate` checks everything else the sheet plots, for the four stocks whose
+plots have been traced into `src/reference.rs`: `vision3-500t`, `portra400`,
+`trix400` and `tmax100`. It measures the model the way each plot was made and
+prints how far apart the two are:
+
+- **Characteristic curves**, from the toe to the shoulder, as density above
+  unexposed film. Each curve also gets the exposure shift that fits it best,
+  which separates a difference in speed from a difference in shape. The
+  black-and-white sheets plot a curve for each of several times in D-76, so
+  those also score pushing and pulling, with the average gradient (G-bar) of
+  the sheet and the model at each time.
+- **Granularity** at every density (Vision3 500T only; the other sheets give
+  one figure, which calibration already matches).
+- **Sharpness**: the modulation transfer function, from a sinusoidal pattern
+  taken through scattering in the emulsion, halation and development. The
+  scanner's blur is left out, because a sheet's curve is the film's alone.
+
+```bash
+soup validate                          # the scoreboard
+soup validate --stock trix400 --detail # every point: sheet, model, error
+```
+
+Curves are compared at equal exposure in lux-seconds, and stops are counted
+from the exposure a metered middle grey gives the film: 8.125 lux-seconds over
+the exposure index, as `soup calibrate` assumes. Kodak's colour sheets count
+stops from an exposure they mark as normal, which is more than that: 0.84
+stops more on the Portra 400 sheet and about a stop more on the Vision3 500T
+sheet. A black-and-white sheet's development times are matched to the
+model's by contrast: the model's standard development is the time at which
+the sheet's film has the model's average gradient.
+
+What the scoreboard shows:
+
+- Characteristic curves follow the sheets from the toe to the shoulder.
+  Portra 400's red and green layers and all three of Vision3 500T's are
+  within 0.035 RMS over the 13 to 16 stops the sheets plot. Before the
+  emulsions were fitted to these curves (see below) they were 0.06 to 0.16
+  out, with a toe that was too long and a shoulder that came too early.
+- Portra 400's blue layer is 0.12 out. On the sheet it is 0.7 stops faster
+  than the other two, and calibration gives every layer the same speed.
+  Moved by that much, its curve is within 0.02.
+- Contrast follows development time. Tri-X goes from a G-bar of 0.46 at 6
+  minutes to 0.79 at 12, and the model from 0.44 to 0.78; T-Max 100 from
+  0.54 at 6 minutes to 0.87 at 10, and the model from 0.55 to 0.84. The
+  rate at which a developing crystal forms dye was chosen to fit these two
+  sheets, so they show how well one rate serves both films, not how well it
+  would predict a third. Before development was progressive the model
+  stayed at 0.57 at every time.
+- Grain is too fine in the shadows. Real Vision3 500T is grainiest just
+  above the toe and unexposed film is grainy too; the model's granularity
+  rises with density and is 55% to 75% low below a density of 0.25.
+- Sharpness follows the sheets on the four traced stocks, whose scatter
+  was fitted to them layer by layer. Seven of the eight layers are within
+  3.5 points on average, from 3 or 5 cycles/mm to the 70 to 125 their
+  sheets reach. T-Max 100 records 66% at 100 cycles/mm where the sheet has
+  64%. The lift over 100% that development effects give real film at 5 to
+  20 cycles/mm is there too: Tri-X peaks at 111% on the sheet and 110% in
+  the model.
+- Portra 400's blue layer is 5 points out, because its lift is too small:
+  the sheet's curve reaches 118% and the model's 107%.
+
+### Fitting the emulsions
+
+Calibration scales the emulsions a stock's datasheet names; it doesn't
+change how far apart in speed they are, how even their crystals are in size
+or how much dye each can form, and those decide the curve's shape away from
+middle grey. Stocks of one kind share a set of emulsions, and `soup fit`
+fits a set to the traced curves of the stocks that use it:
+
+```bash
+soup fit --stock portra400 # prints the emulsions as Rust source
+```
+
+It prints the fitted set for `src/datasheets.rs`; paste it in and run `soup
+calibrate`. Every candidate set is calibrated before it is scored, and
+scored on shape alone: each curve is compared with the sheet's with the two
+moved to reach their speed point at the same exposure, since calibration
+sets the speed. Three sets have been fitted:
+
+| emulsions | fitted to | used by |
+|---|---|---|
+| colour negative | `portra400`, `vision3-500t` | Portra, Vision3, CineStill, Fujifilm Pro, `sodium500t`, `meadow200` |
+| cubic silver | `trix400` | Tri-X, Double-X, HP5, FP4, Pan F, Fomapan, `slate400` |
+| tabular silver | `tmax100` | T-Max, Delta |
+
+A stock that shares a fitted set gets its curve shape from another film's
+sheet, scaled to its own speed and contrast. The consumer colour negatives
+(Gold, UltraMax, Ektar, Fujicolor, Superia) and `phoenix200` use two sets
+that no traced stock uses, and those are still set by hand.
+
+To add a stock, trace its sheet's plots into a `Reference` in
+`src/reference.rs` and add it to `ALL`, then fit the emulsions it uses
+again.
+
 A RAW file is decoded with the stock's white balance, because film has no
 white-balance setting. Daylight scenes on `cinestill800t` come out blue and
 tungsten-lit rooms on `portra400` come out amber, as they would on film.
@@ -403,11 +502,11 @@ tungsten-lit rooms on `portra400` come out amber, as they would on film.
 | stage | runs on | what happens |
 |---|---|---|
 | decode | Core Image | RAW to linear scene light, with Apple's tone curve, local tone mapping and sharpening turned off |
-| expose | GPU | scene RGB to the exposure of each colour record, through a matrix fitted to the stock's spectral sensitivities |
+| expose | GPU | scene RGB to the exposure of each colour record, through a matrix fitted to the stock's spectral sensitivities; then the light scatters in the emulsion, which softens the picture |
 | halation | Neural Engine | light that passes through the emulsion, reflects off the back of the base and exposes it again, as a near and a far glow, mostly into the red record |
 | inhibition | Neural Engine | developer exhaustion and DIR-coupler inhibitors diffuse sideways from dense areas and slow development nearby. This gives edge effects and stronger colour separation |
-| develop | GPU | the crystals behind every pixel: sizes from the emulsion's distribution, a Poisson count of absorbed photons each, a latent image for those that caught at least four, and a chance of developing that grows with the latent image and the development time |
-| print | GPU | the dye spreads; the lab meters the negative and corrects the print exposure; the negative is printed spectrally onto colour paper (see [The print](#the-print)) |
+| develop | GPU | the crystals behind every pixel: sizes from the emulsion's distribution, a Poisson count of absorbed photons each, a latent image for those that caught at least four, a chance of starting to develop that grows with the latent image and the development time, and dye from each started crystal that grows with the time and falls with the inhibitors around it |
+| print | GPU | the optics that scan or print the negative blur it, grain and all; the lab meters the negative and corrects the print exposure; the negative is printed spectrally onto colour paper (see [The print](#the-print)) |
 | scan | GPU | with `--print scanner`, and for black and white: a scanner sets its black point on the film's fog, balances the channels and prints through a paper curve set up for a normal negative. Like a lab scanner's auto-levels it takes back about half of a film's departure from normal contrast, so soft films still print a little soft and contrasty or pushed ones a little hard |
 
 Each colour record has three emulsions: fast with large crystals, medium, and
@@ -419,21 +518,47 @@ across and four down each; `NO_COLOR` or a pipe leaves the colours out.
 
 **Crystals are counted by size class, not visited one by one.** Each
 emulsion's crystals are split into 32 equally likely sizes. For each pixel and
-size, soup works out the chance that a crystal of that size develops (summing
-over how many photons it might have caught) and draws how many develop from a
-Poisson distribution. Because crystals are scattered at random and develop
+size, soup works out the chance that a crystal of that size starts to develop
+(averaged over how many photons it might have caught) and draws how many do
+from a Poisson distribution. Because crystals are scattered at random and develop
 independently, that gives exactly the same statistics as visiting every
 crystal, and the cost doesn't grow with the count. That matters: matching
-Portra 400's published granularity takes about 350 billion crystals per 35mm
+Portra 400's published granularity takes about 470 billion crystals per 35mm
 frame, which would take over 10 s one at a time and takes 1.8 s this way.
 
 Those counts are higher than real film coats. Real film suppresses grain in
 ways soup doesn't model, such as inhibitors from one developing crystal
 slowing its neighbours, so the count stands in for them. Crystal sizes come
-out realistic: Pan F's largest are 0.35 µm and Delta 3200's 2.6 µm.
+out realistic: Pan F's largest are 0.43 µm and Delta 3200's 2.2 µm.
 
 Bigger frames (`--frame 56` for 6x6) put more crystals behind each pixel, so
 grain gets finer, as it does on medium format.
+
+**Development is progressive.** A crystal that has started to develop goes on
+reducing its silver for as long as the film is in the developer, so the dye
+it leaves grows with development time, up to all the crystal can give.
+Standard development stops short of that. Pushing therefore raises contrast
+as well as speed: `--push 1` gives a black-and-white film 45% longer and about
+40% more contrast, and a colour negative 15% longer, as Kodak's C-41
+instructions do, and about 14% more. Inhibitors slow the same growth. A
+stock's curves are measured on large neutral patches, so inhibition is
+counted from the level such a patch has: where there is less inhibitor than
+that, as on the dense side of an edge, crystals form more dye, and where
+there is more, as in a thin layer beside a dense one, they form less.
+
+**Sharpness has two parts.** Light scatters in the emulsion before any
+crystal absorbs it, so that blur is applied to the exposure, ahead of
+development: it softens the picture and leaves the grain alone. How far the
+light scatters comes from each sheet's MTF curve. On the black-and-white
+sheets modulation falls with frequency as a Gaussian blur's does; on the
+colour sheets it falls far more slowly at high frequencies, as a spread with
+long tails does, so colour stocks get one. The layers of a colour film are
+not equally sharp: Portra 400's softest is its red layer, at the bottom of
+the film, and Vision3 500T's is its blue. A colour stock whose sheet has
+been traced has a scatter for each layer. The optics that scan or print the
+negative blur it again after development, grain included, by the same
+2.5 µm (sigma) for every stock. So grain is crisper than the picture it is
+made of, as it is on film.
 
 **The grain microscope** (`soup microscope`) develops a small patch again on
 the CPU, from the same random streams as the GPU, and places each developed
@@ -470,12 +595,18 @@ Among them:
 
 - The GPU develops the same crystals as the CPU model, pixel by pixel.
 - Every stock measures as its datasheet says (speed, contrast, granularity).
+- Every stock with reference curves can be scored against them, and film
+  that spreads nothing has a flat modulation transfer function.
+- Light scatters across an edge on the GPU as the stock's scatter says.
 - Developed pixels average to the exact expected density, and the Poisson
   draws have the right mean and variance.
 - The Neural Engine's half-precision halation matches the CPU's to within
   0.5%.
 - Every stock's density rises with exposure.
-- Pushing raises density.
+- Pushing raises density, and a started crystal forms more dye given
+  longer.
+- The chance of a crystal starting to develop matches a sum over every
+  photon count.
 - soup's CAM16 agrees with the published worked example, and comes back to
   the colour it started from.
 - Prints keep their metadata in JPEG, PNG and TIFF.
@@ -524,14 +655,14 @@ The film is Super 35 unless `--frame` says otherwise: 24.89 mm on its long
 side, the frame of most cinema cameras. `--frame 12.52` is Super 16 and
 `--frame 5.79` Super 8, each with coarser grain.
 
-A small frame can't hold a 4K picture's detail. Each stock's sheet gives
-how far its dye clouds, its emulsion and a scanner spread the picture,
-about 4 µm for Vision3, and pixels finer than that hold nothing more. So
-soup develops each frame no finer than that, about 1,400 pixels across for
-Super 8 and 2,900 for Super 16, and then scales the print back up to the
-clip's size, with the same grain and detail. On a 4K clip, Super 8 renders
-about three times as fast and Super 16 one and a half times; Super 35 at
-4K is already coarser than the spread and develops at full size.
+A small frame can't hold a 4K picture's detail. Scattering in the emulsion
+and a scanner's optics spread the picture by 4 to 5 µm on the Vision3
+stocks, and pixels finer than that hold next to nothing more. So soup
+develops each frame no finer than that, about 1,200 to 1,400 pixels across
+for Super 8 and 2,500 to 3,000 for Super 16, and then scales the print back
+up to the clip's size, with the same grain and detail. On a 4K clip, Super 8
+renders about three times as fast and Super 16 one and a half times; Super
+35 at 4K is already coarser than the spread and develops at full size.
 
 Film never holds quite still. Each frame weaves a little as the film moves
 in the gates of the camera, the printer and the projector: partly a slow
@@ -623,8 +754,22 @@ moved as it will be in the render.
   relative exposure), and Ilford and Foma spectral curves, converted from
   tungsten-lit wedge spectrograms. Discontinued and repackaged films are
   modelled on their last sheet; CineStill 400D's origin is unconfirmed.
-- **Push behaviour isn't calibrated.** Every stock pushes by the same
-  development-time model, not by its sheet's time–contrast curve.
+- **Push behaviour is fitted to two films.** How fast contrast builds with
+  development time was chosen to fit the Tri-X and T-Max 100 sheets in
+  D-76, and every stock uses that rate. No colour sheet plots contrast
+  against time, so a pushed colour negative is the least certain: its
+  developer time follows Kodak's C-41 instructions and its gain in contrast
+  is the black-and-white films'.
+- **Curve shapes are fitted to four sheets.** A stock without traced curves
+  takes its curve's shape from the emulsions it shares with one that has
+  them, or from a set chosen by hand, and only three numbers per layer come
+  from its own sheet. `soup validate` lists where the traced stocks still
+  differ from theirs.
+- **The other Vision3 stocks keep Kodak's exposure index as their speed.**
+  Vision3 500T's sheet shows it reaching its speed point two thirds of a
+  stop earlier than an ISO 500 film would, and soup now calibrates it to
+  ISO 800. The 50D, 200T and 250D sheets haven't been traced, so those
+  stocks may be as much too slow.
 - **Colour reversal (slide) films aren't supported**: Velvia, Provia and
   Ektachrome need a reversal process and a positive scan.
 - **Clipped highlights are a guess.** Halation depends on how bright a lamp
@@ -668,8 +813,14 @@ moved as it will be in the render.
   values, and soup reads them as the file stores them, which is what the
   makers' video-range files do. Full-range files are rarer and may not be
   meant the same way.
-- **The full frame blurs dye clouds and scanner optics together**
-  (`scan_spread_um`), while the microscope draws each crystal's own dye cloud.
+- **Most colour stocks have one sharpness for all three layers.** It comes
+  from one point of the sheet's green curve, the frequency at which it
+  crosses 50%. Only `portra400`, `vision3-500t` and `cinestill800t` have a
+  scatter for each layer, fitted to whole curves, and on those two sheets
+  the softest layer halves modulation at about two thirds of the green
+  layer's frequency.
+- **The full frame leaves out the dye clouds**, which are much smaller than
+  the scanner's blur. The microscope draws each crystal's own.
 
 ## Using it from ream
 

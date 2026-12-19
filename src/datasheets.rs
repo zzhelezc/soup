@@ -20,8 +20,8 @@ pub struct Datasheet {
     /// emulsions to this.
     pub iso: f32,
     /// The speed the camera meters for. It differs from `iso` when a film is
-    /// rated faster than it measures, as CineStill rates Vision3 500T at
-    /// 800 and Kodak and Ilford sell their ISO 800–1000 films for EI 3200.
+    /// rated faster than it measures, as Kodak and Ilford sell their ISO
+    /// 800–1000 films for EI 3200, or slower, as Kodak rates Vision3 500T.
     pub exposure_index: f32,
     /// Colour temperature of the light the film is balanced for.
     pub balance_kelvin: f32,
@@ -36,9 +36,11 @@ pub struct Datasheet {
     /// Gaussian radius of one crystal's dye cloud or silver clump, as a
     /// multiple of its diameter. Only the grain microscope uses it.
     pub dye_cloud_ratio: f32,
-    /// Gaussian radius, in micrometres, of the blur the dye clouds,
-    /// scattering in the emulsion and the scanner add together.
-    pub scan_spread_um: f32,
+    /// The spatial frequency, in cycles per millimetre, at which light
+    /// scattering in the emulsion halves the modulation of a pattern, for
+    /// the red-, green- and blue-sensitive layers. Black-and-white film
+    /// uses the first.
+    pub scatter_half_cycles_per_mm: [f32; 3],
     /// Density the scanner reads in each channel (row) from each dye
     /// (column), after the orange mask.
     pub dye_crosstalk: [[f32; 3]; 3],
@@ -64,6 +66,7 @@ pub struct LayerSheet {
 
 /// One emulsion of a layer, before calibration. Diameters are multiplied
 /// by the stock's size scale, counts by the layer's count scale, and so on.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmulsionShape {
     pub diameter_um: f32,
     /// Standard deviation of ln(diameter).
@@ -76,13 +79,15 @@ pub struct EmulsionShape {
 // ---------------------------------------------------------------------------
 // Emulsion structures
 
-/// A fast, a medium and a slow emulsion, about three stops apart, as most
-/// colour negatives coat each layer. The curve stays straight more than
-/// five stops over middle grey, like Portra and Vision3.
+/// A fast, a medium and a slow emulsion, three to four stops apart, as most
+/// colour negatives coat each layer. Their sensitivities, size spreads and
+/// dye were fitted to the sheets' curves for Portra 400 and Vision3 500T by
+/// `soup fit --stock portra400`: a short toe, then a straight line to more
+/// than seven stops over middle grey.
 const COLOUR_NEGATIVE: &[EmulsionShape] = &[
     EmulsionShape {
         diameter_um: 1.25,
-        size_spread: 0.45,
+        size_spread: 0.46,
         crystals_per_um2: 0.7,
         sensitivity: 1.0,
         dmax: 0.5,
@@ -91,20 +96,21 @@ const COLOUR_NEGATIVE: &[EmulsionShape] = &[
         diameter_um: 0.8,
         size_spread: 0.45,
         crystals_per_um2: 1.9,
-        sensitivity: 0.33,
-        dmax: 0.59,
+        sensitivity: 0.244,
+        dmax: 0.527,
     },
     EmulsionShape {
         diameter_um: 0.52,
-        size_spread: 0.45,
+        size_spread: 0.5,
         crystals_per_um2: 4.0,
-        sensitivity: 0.11,
+        sensitivity: 0.0302,
         dmax: 0.71,
     },
 ];
 
-/// The same three emulsions closer together, so the curve shoulders about
-/// four stops over middle grey, like Gold, UltraMax and Superia.
+/// Three emulsions close together, so the curve shoulders about four stops
+/// over middle grey, like Gold, UltraMax and Superia. None of these stocks'
+/// curves has been traced, so this structure is set by hand.
 const COLOUR_NEGATIVE_SHORT: &[EmulsionShape] = &[
     EmulsionShape {
         diameter_um: 1.25,
@@ -149,54 +155,56 @@ const COLOUR_NEGATIVE_CONTRASTY: &[EmulsionShape] = &[
 ];
 
 /// Black-and-white film with conventional, roughly cubic crystals of
-/// widely varying size, which gives a long toe.
+/// widely varying size, which gives a long toe. Fitted to the Tri-X sheet's
+/// curves by `soup fit --stock trix400`.
 const SILVER_CUBIC: &[EmulsionShape] = &[
     EmulsionShape {
         diameter_um: 1.35,
-        size_spread: 0.48,
+        size_spread: 0.41,
         crystals_per_um2: 0.8,
         sensitivity: 1.0,
         dmax: 0.61,
     },
     EmulsionShape {
         diameter_um: 0.85,
-        size_spread: 0.48,
+        size_spread: 0.445,
         crystals_per_um2: 2.0,
-        sensitivity: 0.3,
-        dmax: 0.7,
+        sensitivity: 0.311,
+        dmax: 0.662,
     },
     EmulsionShape {
         diameter_um: 0.55,
-        size_spread: 0.48,
+        size_spread: 0.49,
         crystals_per_um2: 4.0,
-        sensitivity: 0.09,
+        sensitivity: 0.0596,
         dmax: 0.78,
     },
 ];
 
 /// Black-and-white film with flat tabular crystals (Kodak T-Max, Ilford
-/// Delta). They are much more even in size, which gives a shorter toe and
-/// a straighter curve.
+/// Delta). They are more even in size, which gives a shorter toe and a
+/// straighter curve. Fitted to the T-Max 100 sheet's curves by
+/// `soup fit --stock tmax100`.
 const SILVER_TABULAR: &[EmulsionShape] = &[
     EmulsionShape {
         diameter_um: 1.3,
-        size_spread: 0.32,
+        size_spread: 0.375,
         crystals_per_um2: 0.8,
         sensitivity: 1.0,
         dmax: 0.6,
     },
     EmulsionShape {
         diameter_um: 0.85,
-        size_spread: 0.32,
+        size_spread: 0.46,
         crystals_per_um2: 2.0,
-        sensitivity: 0.36,
-        dmax: 0.7,
+        sensitivity: 0.334,
+        dmax: 0.662,
     },
     EmulsionShape {
         diameter_um: 0.55,
-        size_spread: 0.32,
+        size_spread: 0.4,
         crystals_per_um2: 4.0,
-        sensitivity: 0.13,
+        sensitivity: 0.0861,
         dmax: 0.78,
     },
 ];
@@ -361,9 +369,12 @@ const FOURTH_LAYER: Lobe = lobe(522.0, 70.0, -0.3);
 // green layers and the blue layer gets 1.6 times it, the ratio Vision3's
 // per-layer measurements show.
 //
-// `scan_spread_um` comes from each sheet's MTF: a Gaussian with the green
-// layer's 50% frequency, combined with 2.5 µm for a good scanner. Where no
-// MTF is published it is estimated from resolving power or similar films.
+// `scatter_half_cycles_per_mm` comes from each sheet's MTF: the frequency at
+// which the green layer's response is 50%, used for all three layers. Where
+// no MTF is published it is estimated from resolving power or similar
+// films. For the four stocks whose MTF curves are traced in
+// `src/reference.rs` it is, for each layer, the value at which `soup
+// validate` shows the model's whole curve closest to the sheet's.
 
 // ---------------------------------------------------------------------------
 // Stocks
@@ -427,7 +438,7 @@ const PORTRA_160: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.4,
-    scan_spread_um: 3.8,
+    scatter_half_cycles_per_mm: [65.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.22, 0.64, 0.85],
     mask: Mask::Orange,
@@ -450,7 +461,7 @@ const PORTRA_400: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.0,
+    scatter_half_cycles_per_mm: [38.0, 58.0, 64.0],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.22, 0.65, 0.87],
     mask: Mask::Orange,
@@ -473,7 +484,7 @@ const PORTRA_800: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.6,
-    scan_spread_um: 4.2,
+    scatter_half_cycles_per_mm: [56.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.31, 0.71, 1.02],
     mask: Mask::Orange,
@@ -496,7 +507,7 @@ const EKTAR_100: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: STRONG_INTERIMAGE,
     dye_cloud_ratio: 1.4,
-    scan_spread_um: 4.3,
+    scatter_half_cycles_per_mm: [54.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.21, 0.64, 0.85],
     mask: Mask::Orange,
@@ -519,7 +530,7 @@ const GOLD_200: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: STRONG_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.5,
+    scatter_half_cycles_per_mm: [50.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.25, 0.66, 0.96],
     mask: Mask::Orange,
@@ -542,7 +553,7 @@ const ULTRAMAX_400: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: STRONG_INTERIMAGE,
     dye_cloud_ratio: 1.6,
-    scan_spread_um: 4.5,
+    scatter_half_cycles_per_mm: [50.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.29, 0.69, 0.98],
     mask: Mask::Orange,
@@ -566,7 +577,7 @@ const VISION3_50D: Datasheet = Datasheet {
     halation: REM_JET,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.4,
-    scan_spread_um: 4.9,
+    scatter_half_cycles_per_mm: [44.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.17, 0.58, 0.85],
     mask: Mask::Orange,
@@ -590,7 +601,7 @@ const VISION3_250D: Datasheet = Datasheet {
     halation: REM_JET,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.4,
+    scatter_half_cycles_per_mm: [52.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.18, 0.58, 0.84],
     mask: Mask::Orange,
@@ -618,18 +629,21 @@ const VISION3_200T: Datasheet = Datasheet {
     halation: REM_JET,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.2,
+    scatter_half_cycles_per_mm: [56.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.18, 0.58, 0.85],
     mask: Mask::Orange,
 };
 
-/// Kodak H-1-5219 (2015).
+/// Kodak H-1-5219 (2015). Kodak rates it at an exposure index of 500 and
+/// gives no ISO speed. The sheet's curves reach ISO 5800's speed point, 0.15
+/// above unexposed film, at about 0.0017 lux-seconds, which is ISO 800: the
+/// speed CineStill sells it at.
 const VISION3_500T: Datasheet = Datasheet {
     name: "vision3-500t",
     description: "Kodak Vision3 500T 5219: tungsten motion picture negative for night and interiors",
     kind: Kind::ColourNegative,
-    iso: 500.0,
+    iso: 800.0,
     exposure_index: 500.0,
     balance_kelvin: 3200.0,
     layers: VISION3_500T_LAYERS,
@@ -637,7 +651,7 @@ const VISION3_500T: Datasheet = Datasheet {
     halation: REM_JET,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.6,
-    scan_spread_um: 4.3,
+    scatter_half_cycles_per_mm: [56.0, 47.0, 31.0],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.19, 0.59, 0.84],
     mask: Mask::Orange,
@@ -699,7 +713,7 @@ const FUJICOLOR_C200: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: MODERATE_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.0,
+    scatter_half_cycles_per_mm: [60.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.13, 0.43, 0.73],
     mask: Mask::Orange,
@@ -722,7 +736,7 @@ const SUPERIA_400: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: MODERATE_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.1,
+    scatter_half_cycles_per_mm: [58.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.13, 0.45, 0.73],
     mask: Mask::Orange,
@@ -745,7 +759,7 @@ const PRO_160NS: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.4,
-    scan_spread_um: 3.5,
+    scatter_half_cycles_per_mm: [77.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.27, 0.82, 0.92],
     mask: Mask::Orange,
@@ -768,7 +782,7 @@ const PRO_400H: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: GENTLE_INTERIMAGE,
     dye_cloud_ratio: 1.5,
-    scan_spread_um: 4.5,
+    scatter_half_cycles_per_mm: [50.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.17, 0.70, 0.95],
     mask: Mask::Orange,
@@ -791,7 +805,7 @@ const SUPERIA_1600: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: MODERATE_INTERIMAGE,
     dye_cloud_ratio: 1.6,
-    scan_spread_um: 4.5,
+    scatter_half_cycles_per_mm: [50.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.17, 0.36, 0.75],
     mask: Mask::Orange,
@@ -819,7 +833,7 @@ const PHOENIX_200: Datasheet = Datasheet {
     halation: LIMITED_ANTI_HALATION,
     adjacency: MODERATE_INTERIMAGE,
     dye_cloud_ratio: 1.8,
-    scan_spread_um: 5.5,
+    scatter_half_cycles_per_mm: [38.0; 3],
     dye_crosstalk: UNMASKED_CROSSTALK,
     base_density: [0.45, 0.90, 0.50],
     mask: Mask::Absent,
@@ -854,7 +868,7 @@ const TRI_X_400: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 4.1,
+    scatter_half_cycles_per_mm: [49.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.27, 0.27, 0.27],
     mask: Mask::Absent,
@@ -881,7 +895,7 @@ const TMAX_100: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.5,
-    scan_spread_um: 3.2,
+    scatter_half_cycles_per_mm: [112.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.22, 0.22, 0.22],
     mask: Mask::Absent,
@@ -908,7 +922,7 @@ const TMAX_400: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.5,
-    scan_spread_um: 3.5,
+    scatter_half_cycles_per_mm: [77.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.22, 0.22, 0.22],
     mask: Mask::Absent,
@@ -936,7 +950,7 @@ const TMAX_P3200: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 3.9,
+    scatter_half_cycles_per_mm: [63.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.35, 0.35, 0.35],
     mask: Mask::Absent,
@@ -963,7 +977,7 @@ const DOUBLE_X: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 4.5,
+    scatter_half_cycles_per_mm: [50.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.23, 0.23, 0.23],
     mask: Mask::Absent,
@@ -991,7 +1005,7 @@ const HP5_PLUS: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 4.1,
+    scatter_half_cycles_per_mm: [58.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.15, 0.15, 0.15],
     mask: Mask::Absent,
@@ -1018,7 +1032,7 @@ const FP4_PLUS: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 3.6,
+    scatter_half_cycles_per_mm: [72.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.15, 0.15, 0.15],
     mask: Mask::Absent,
@@ -1046,7 +1060,7 @@ const PAN_F_PLUS: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.5,
-    scan_spread_um: 3.2,
+    scatter_half_cycles_per_mm: [94.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.12, 0.12, 0.12],
     mask: Mask::Absent,
@@ -1073,7 +1087,7 @@ const DELTA_100: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.5,
-    scan_spread_um: 3.3,
+    scatter_half_cycles_per_mm: [87.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.12, 0.12, 0.12],
     mask: Mask::Absent,
@@ -1101,7 +1115,7 @@ const DELTA_400: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.5,
-    scan_spread_um: 3.6,
+    scatter_half_cycles_per_mm: [72.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.30, 0.30, 0.30],
     mask: Mask::Absent,
@@ -1129,7 +1143,7 @@ const DELTA_3200: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 4.1,
+    scatter_half_cycles_per_mm: [58.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.30, 0.30, 0.30],
     mask: Mask::Absent,
@@ -1157,7 +1171,7 @@ const FOMAPAN_100: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 3.75,
+    scatter_half_cycles_per_mm: [67.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.20, 0.20, 0.20],
     mask: Mask::Absent,
@@ -1186,7 +1200,7 @@ const FOMAPAN_400: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 4.1,
+    scatter_half_cycles_per_mm: [58.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.22, 0.22, 0.22],
     mask: Mask::Absent,
@@ -1212,7 +1226,7 @@ const SODIUM_500T: Datasheet = Datasheet {
     halation: NO_ANTI_HALATION,
     adjacency: STRONG_INTERIMAGE,
     dye_cloud_ratio: 1.6,
-    scan_spread_um: 7.0,
+    scatter_half_cycles_per_mm: [29.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.22, 0.55, 0.78],
     mask: Mask::Orange,
@@ -1235,7 +1249,7 @@ const MEADOW_200: Datasheet = Datasheet {
     halation: ANTI_HALATION_LAYER,
     adjacency: MODERATE_INTERIMAGE,
     dye_cloud_ratio: 1.4,
-    scan_spread_um: 5.5,
+    scatter_half_cycles_per_mm: [38.0; 3],
     dye_crosstalk: MASKED_CROSSTALK,
     base_density: [0.20, 0.52, 0.74],
     mask: Mask::Orange,
@@ -1262,7 +1276,7 @@ const SLATE_400: Datasheet = Datasheet {
     halation: SILVER_BACKING,
     adjacency: SILVER_ADJACENCY,
     dye_cloud_ratio: 0.6,
-    scan_spread_um: 3.0,
+    scatter_half_cycles_per_mm: [113.0; 3],
     dye_crosstalk: NO_CROSSTALK,
     base_density: [0.18, 0.18, 0.18],
     mask: Mask::Absent,

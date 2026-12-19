@@ -29,7 +29,8 @@ pub struct Emulsion {
     /// Fraction of incident photons a crystal absorbs (after spectral
     /// sensitising), relative to the stock's `photons_per_um2_at_grey`.
     pub sensitivity: f32,
-    /// Optical density this emulsion adds when every crystal develops.
+    /// Optical density this emulsion adds when every crystal develops, in
+    /// standard development.
     pub dmax: f32,
 }
 
@@ -105,15 +106,20 @@ pub struct Stock {
     pub photons_per_um2_at_grey: f32,
     /// Photons a crystal must absorb to hold a stable latent image.
     pub latent_threshold: u32,
-    /// Development rate of a crystal that just holds a latent image, per
-    /// unit of standard development time.
+    /// The rate at which a crystal that just holds a latent image starts
+    /// to develop, per unit of standard development time.
     pub develop_rate: f32,
-    /// Development rate of a crystal one photon short of a latent image,
+    /// The starting rate of a crystal one photon short of a latent image,
     /// relative to `develop_rate`. Long (pushed) development reaches these.
     pub sub_latent_rate: f32,
-    /// Development rate of crystals with no latent image (chemical fog),
+    /// The starting rate of crystals with no latent image (chemical fog),
     /// relative to `develop_rate`.
     pub fog_rate: f32,
+    /// The rate at which a crystal that has started to develop reduces the
+    /// silver it has left, per unit of standard development time. Standard
+    /// development stops with some of it unreduced, so density goes on
+    /// rising with time.
+    pub growth_rate: f32,
     /// Exposure of each layer (row) from linear scene RGB (columns). Each
     /// row sums to 1, so a neutral grey exposes every layer equally.
     pub spectral: [[f32; 3]; 3],
@@ -124,10 +130,16 @@ pub struct Stock {
     /// leaves (or of its clump of silver filaments), as a multiple of the
     /// crystal's diameter. Only the grain microscope draws single clouds.
     pub dye_cloud_ratio: f32,
-    /// Gaussian radius (sigma), in micrometres, of everything that spreads
-    /// the image at scan time beyond the crystals themselves: dye clouds
-    /// from crystals at different depths, light scattered in the emulsion,
-    /// and the scanner's optics. The full frame is blurred by this.
+    /// Light scatters in the emulsion before a crystal absorbs it, which
+    /// softens the picture but not the grain. This is the spatial
+    /// frequency, in cycles per millimetre, at which the scattering halves
+    /// the modulation of a pattern in each layer. `scatter` gives the
+    /// spread itself.
+    pub scatter_half_cycles_per_mm: [f32; 3],
+    /// Gaussian radius (sigma), in micrometres, of the blur of the optics
+    /// that scan or print the negative. It softens the grain as well as the
+    /// picture. The full frame leaves out the dye clouds, which are much
+    /// smaller.
     pub scan_spread_um: f32,
     /// Density the scanner reads in each channel (row) from each dye
     /// (column), after the orange mask has cancelled most of the dyes'
@@ -144,6 +156,33 @@ pub struct Stock {
 /// an emulsion of sensitivity 1, when the camera meters for ISO 100. Faster
 /// film is exposed to proportionally less light.
 const PHOTONS_PER_UM2_AT_GREY_AT_ISO_100: f32 = 35.0;
+
+/// How fast a started crystal develops, per unit of standard development
+/// time. Chosen so that contrast rises with time in the developer as it
+/// does on the Tri-X and T-Max 100 sheets; `soup validate` shows the fit.
+const GROWTH_RATE: f32 = 0.2;
+
+/// The blur of a good film scanner's optics, as a Gaussian radius (sigma)
+/// in micrometres: it halves a pattern's modulation at 75 cycles/mm.
+const SCAN_SPREAD_UM: f32 = 2.5;
+
+/// One Gaussian of a spread of light: the share of the light it carries
+/// and its radius (sigma).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gaussian {
+    pub share: f32,
+    pub sigma_um: f32,
+}
+
+/// The frequency at which a Gaussian halves a pattern's modulation, in
+/// cycles per radius (sigma): sqrt(ln 2 / 2) / π.
+const GAUSSIAN_HALF_CYCLES_PER_SIGMA: f32 = 0.187_39;
+
+/// The share and radius of each Gaussian in a colour film's scatter. The
+/// radii are multiples of `Stock::scatter_um`. The three together pass
+/// 1 / (1 + (f / h)²) of a pattern of frequency f, to within 0.003, where h
+/// is the stock's `scatter_half_cycles_per_mm`.
+const COLOUR_SCATTER: [(f32, f32); 3] = [(0.327, 1.750), (0.475, 0.883), (0.198, 0.337)];
 
 /// The scales `soup calibrate` fits so a stock's emulsions measure the way
 /// its datasheet says.
@@ -186,6 +225,35 @@ impl Calibration {
 }
 
 impl Stock {
+    /// Radius (sigma), in micrometres, of the Gaussian that halves a
+    /// pattern's modulation at the frequency the scattering in `layer`
+    /// does.
+    pub fn scatter_um(&self, layer: usize) -> f32 {
+        1000.0 * GAUSSIAN_HALF_CYCLES_PER_SIGMA / self.scatter_half_cycles_per_mm[layer]
+    }
+
+    /// How light spreads in the emulsion before a crystal of `layer`
+    /// absorbs it, as Gaussians whose shares sum to 1.
+    ///
+    /// The shape is the one the traced sheets show. On the Tri-X sheet,
+    /// modulation falls with frequency as a Gaussian's does. On the Portra
+    /// 400 and Vision3 500T sheets it falls far more slowly at high
+    /// frequencies, as 1 / (1 + (f / h)²), which is the response of a
+    /// spread that falls off exponentially either side of a line.
+    pub fn scatter(&self, layer: usize) -> Vec<Gaussian> {
+        let sigma_um = self.scatter_um(layer);
+        match self.kind {
+            Kind::BlackAndWhite => vec![Gaussian { share: 1.0, sigma_um }],
+            Kind::ColourNegative => COLOUR_SCATTER
+                .iter()
+                .map(|&(share, radius)| Gaussian {
+                    share,
+                    sigma_um: radius * sigma_um,
+                })
+                .collect(),
+        }
+    }
+
     pub fn layer_count(&self) -> usize {
         self.layers.len()
     }
@@ -237,12 +305,14 @@ impl Stock {
             develop_rate: 0.35,
             sub_latent_rate: 0.12,
             fog_rate: 0.02,
+            growth_rate: GROWTH_RATE,
             spectral,
             layers,
             halation: sheet.halation,
             adjacency: sheet.adjacency,
             dye_cloud_ratio: sheet.dye_cloud_ratio,
-            scan_spread_um: sheet.scan_spread_um,
+            scatter_half_cycles_per_mm: sheet.scatter_half_cycles_per_mm,
+            scan_spread_um: SCAN_SPREAD_UM,
             dye_crosstalk: sheet.dye_crosstalk,
             base_density: sheet.base_density,
             mask: sheet.mask,
@@ -282,4 +352,48 @@ pub fn normalise_name(name: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The share of a pattern's modulation that `scatter` passes at
+    /// `cycles_per_mm`.
+    fn passed(scatter: &[Gaussian], cycles_per_mm: f32) -> f32 {
+        scatter
+            .iter()
+            .map(|part| {
+                let sigma_cycles = part.sigma_um * cycles_per_mm / 1000.0;
+                part.share * (-2.0 * std::f32::consts::PI.powi(2) * sigma_cycles.powi(2)).exp()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn scatter_halves_modulation_at_the_half_frequency() {
+        for stock in all() {
+            for layer in 0..stock.layer_count() {
+                let half = passed(&stock.scatter(layer), stock.scatter_half_cycles_per_mm[layer]);
+                assert!((half - 0.5).abs() < 0.003, "{} passes {half}", stock.name);
+            }
+        }
+    }
+
+    #[test]
+    fn colour_scatter_has_a_long_tail() {
+        let stock = by_name("portra400").expect("portra400 exists");
+        let scatter = stock.scatter(0);
+        let shares: f32 = scatter.iter().map(|part| part.share).sum();
+        assert!((shares - 1.0).abs() < 1e-6, "{shares}");
+        for quarter in 0..=16 {
+            let ratio = quarter as f32 / 4.0;
+            let wanted = 1.0 / (1.0 + ratio * ratio);
+            let passed = passed(&scatter, ratio * stock.scatter_half_cycles_per_mm[0]);
+            assert!(
+                (passed - wanted).abs() < 0.003,
+                "{passed} at {ratio} times the half frequency, wanted {wanted}"
+            );
+        }
+    }
 }

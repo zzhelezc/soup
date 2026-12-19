@@ -10,13 +10,19 @@
 //! Crystals are scattered at random, and each one's fate depends only on
 //! its size and the light and inhibition at its pixel. So instead of
 //! visiting every crystal, we split each emulsion into size classes, work
-//! out the chance that a crystal of that size develops, and draw how many
-//! of the class develop from a Poisson distribution. That gives exactly the
-//! distribution visiting every crystal would, at a cost that doesn't grow
-//! with the crystal count. The grain microscope then places each developed
-//! crystal at its own random position.
+//! out the chance that a crystal of that size starts to develop, and draw
+//! how many of the class do from a Poisson distribution. That gives exactly
+//! the distribution visiting every crystal would, at a cost that doesn't
+//! grow with the crystal count. The grain microscope then places each
+//! developed crystal at its own random position.
+//!
+//! Development is progressive. A crystal that has started goes on reducing
+//! its silver for as long as the film is in the developer, so the dye (or
+//! silver) it leaves grows with development time, up to all the crystal
+//! can give. Standard development stops short of that, which is why longer
+//! development raises contrast.
 
-use crate::stock::{Emulsion, Stock};
+use crate::stock::{Emulsion, Kind, Stock};
 
 /// Equally likely size classes each emulsion's crystals are split into.
 pub const SIZE_CLASSES: usize = 32;
@@ -24,12 +30,13 @@ pub const SIZE_CLASSES: usize = 32;
 /// Quantiles averaged into each size class.
 const QUANTILES_PER_CLASS: usize = 8;
 
-/// Photon counts are summed exactly up to this mean. At 12 photons or more
-/// we take the mean itself: the chance of fewer than 4 is then under 0.3%,
-/// and the development rate barely depends on the exact count.
-const PHOTONS_EXACT_BELOW: f32 = 12.0;
-/// Largest photon count summed over below `PHOTONS_EXACT_BELOW`.
-const PHOTONS_MAX_COUNT: u32 = 40;
+/// Below this mean, the chance of a Poisson count reaching a threshold is
+/// summed term by term, because taking it from one minus the chance of
+/// falling short would lose it to rounding.
+const TAIL_SERIES_BELOW: f32 = 2.0;
+/// Terms summed below `TAIL_SERIES_BELOW`. The last is under a millionth of
+/// the first.
+const TAIL_SERIES_TERMS: u32 = 12;
 
 /// Developed-crystal counts are drawn by inverting the Poisson distribution
 /// below this mean, and from its normal approximation above it.
@@ -78,10 +85,15 @@ pub fn size_tables(stock: &Stock) -> Vec<Vec<SizeTable>> {
 }
 
 /// How long the film sits in the developer, relative to standard
-/// development. Each stop of push adds 45%, close to what labs do for C-41
-/// and most black-and-white developers.
-pub fn development_time(push_stops: f32) -> f32 {
-    1.45f32.powf(push_stops)
+/// development. Kodak's C-41 instructions add 30 seconds to the developer's
+/// 3:15 for each stop of push, about 15%. Black-and-white developers are
+/// given longer, and each stop adds 45% here.
+pub fn development_time(kind: Kind, push_stops: f32) -> f32 {
+    let per_stop: f32 = match kind {
+        Kind::ColourNegative => 1.15,
+        Kind::BlackAndWhite => 1.45,
+    };
+    per_stop.powf(push_stops)
 }
 
 /// The settings that apply to every crystal of one development.
@@ -102,8 +114,9 @@ pub struct Site {
     pub layer: usize,
     /// The layer's linear exposure; 0.18 is middle grey.
     pub exposure: f32,
-    /// Fraction by which nearby development slows development here, 0 for
-    /// none.
+    /// Fraction by which development here is slower than in a large
+    /// neutral patch given the same exposure. Negative where there is less
+    /// inhibitor than in such a patch, as on the dense side of an edge.
     pub inhibition: f32,
 }
 
@@ -160,9 +173,9 @@ pub fn for_each_developed(
 struct SizeClass {
     /// Projected area of each crystal, in square micrometres.
     area: f32,
-    /// How many of them developed.
+    /// How many of them started to develop.
     developed: u32,
-    /// What each one adds to the pixel's density.
+    /// What each of those adds to the pixel's density.
     density_per_crystal: f32,
     /// The random bits this class's draw used, from which the microscope
     /// places its crystals.
@@ -183,13 +196,15 @@ fn for_each_size_class(
         let expected_count = emulsion.crystals_per_um2 * development.pixel_area_um2;
         let expected_per_class = expected_count / SIZE_CLASSES as f32;
         let photons_per_um2 = site.exposure / GREY * stock.photons_per_um2_at_grey * emulsion.sensitivity;
-        // Every crystal developed gives `dmax`, whatever the pixel size.
-        let density_per_um2 = emulsion.dmax / (table.mean_area * expected_count);
+        // Every crystal developed gives `dmax` in standard development,
+        // whatever the pixel size.
+        let density_per_um2 = emulsion.dmax / (table.mean_area * expected_count)
+            * relative_growth(stock, development.time, site.inhibition);
 
         for (class, &area) in table.areas.iter().enumerate() {
             let bits = hash(stream ^ (class as u32).wrapping_mul(0x9E37_79B9));
             let probability =
-                development_probability(stock, development.time, photons_per_um2 * area, site.inhibition);
+                starting_probability(stock, development.time, photons_per_um2 * area, site.inhibition);
             visit(SizeClass {
                 area,
                 developed: poisson_count(expected_per_class * probability, bits),
@@ -202,6 +217,7 @@ fn for_each_size_class(
 
 /// Expected density of `layer` at a uniform exposure and inhibition: what
 /// `develop_pixel` gives on average, worked out without drawing anything.
+/// `inhibition` is relative to a large neutral patch, as in `Site`.
 pub fn mean_density(
     stock: &Stock,
     tables: &[Vec<SizeTable>],
@@ -214,32 +230,87 @@ pub fn mean_density(
     for (emulsion_index, emulsion) in stock.layers[layer].emulsions.iter().enumerate() {
         let table = &tables[layer][emulsion_index];
         let photons_per_um2 = exposure / GREY * stock.photons_per_um2_at_grey * emulsion.sensitivity;
-        let mut developed_area = 0.0;
+        let mut started_area = 0.0;
         for &area in &table.areas {
-            developed_area += area * development_probability(stock, time, photons_per_um2 * area, inhibition);
+            started_area += area * starting_probability(stock, time, photons_per_um2 * area, inhibition);
         }
-        density += emulsion.dmax * developed_area / (table.mean_area * SIZE_CLASSES as f32);
+        density += emulsion.dmax * started_area / (table.mean_area * SIZE_CLASSES as f32);
     }
-    density
+    density * relative_growth(stock, time, inhibition)
 }
 
-/// Chance that a crystal develops, given the photons it is expected to
-/// absorb and how strongly inhibitors slow development where it sits. The
-/// photons it actually absorbs are Poisson distributed, so below
-/// `PHOTONS_EXACT_BELOW` we sum over every count.
-pub fn development_probability(stock: &Stock, time: f32, mean_photons: f32, inhibition: f32) -> f32 {
-    let remaining_speed = 1.0 - inhibition.clamp(0.0, 0.95);
-    let develops = |photons: f32| 1.0 - (-development_rate(stock, photons) * remaining_speed * time).exp();
-    if mean_photons >= PHOTONS_EXACT_BELOW {
-        return develops(mean_photons);
-    }
+/// How fast development runs where inhibitors slow it by the fraction
+/// `inhibition`, relative to its speed in a large neutral patch. Development
+/// never quite stops, however much inhibitor there is.
+fn remaining_speed(inhibition: f32) -> f32 {
+    (1.0 - inhibition).max(0.05)
+}
+
+/// How much dye a crystal has formed by the end of development, once it
+/// has started, as a multiple of what it forms in standard development of
+/// a large neutral patch. A started crystal reduces the silver it has
+/// left at `growth_rate`, so the multiple rises with time towards a limit.
+/// Every started crystal is given the same multiple, however late it
+/// started.
+pub fn relative_growth(stock: &Stock, time: f32, inhibition: f32) -> f32 {
+    let reduced = |pace: f32| 1.0 - (-stock.growth_rate * pace).exp();
+    reduced(remaining_speed(inhibition) * time) / reduced(development_time(stock.kind, 0.0))
+}
+
+/// Chance that a crystal starts to develop, given the photons it is
+/// expected to absorb and the fraction by which inhibitors slow development
+/// where it sits.
+///
+/// A crystal that absorbed n photons starts at the rate
+/// `starting_rate(n)`, and n is Poisson distributed. From the latent
+/// threshold T up, the chance of not having started is q^(n - T + 1), where
+/// q is that chance for a crystal with exactly T photons. A Poisson
+/// average of q^n has a closed form, so the average over every n needs only
+/// the few terms below T, and is exact however many photons there are.
+pub fn starting_probability(stock: &Stock, time: f32, mean_photons: f32, inhibition: f32) -> f32 {
+    let threshold = stock.latent_threshold;
+    let pace = remaining_speed(inhibition) * time;
+    let starts = |rate: f32| 1.0 - (-rate * pace).exp();
+
+    // Crystals that fell short of a latent image: one photon short, and
+    // fog.
+    let mut fallen_short = 0.0;
     let mut chance_of_count = (-mean_photons).exp();
-    let mut total = chance_of_count * develops(0.0);
-    for count in 1..=PHOTONS_MAX_COUNT {
-        chance_of_count *= mean_photons / count as f32;
-        total += chance_of_count * develops(count as f32);
+    for count in 0..threshold {
+        fallen_short += chance_of_count * starts(starting_rate(stock, count as f32));
+        chance_of_count *= mean_photons / (count + 1) as f32;
     }
-    total
+
+    // Crystals with a latent image: all of them, less those yet to start.
+    let unstarted = (-stock.develop_rate * pace).exp();
+    let yet_to_start = unstarted.powi(1 - threshold as i32)
+        * (-mean_photons * (1.0 - unstarted)).exp()
+        * poisson_tail(mean_photons * unstarted, threshold);
+    (fallen_short + poisson_tail(mean_photons, threshold) - yet_to_start).max(0.0)
+}
+
+/// Chance that a Poisson count with the given mean is `threshold` or more.
+fn poisson_tail(mean: f32, threshold: u32) -> f32 {
+    // The chance of a count of zero; each loop below steps it on to the
+    // chance of the next count.
+    let mut chance_of_count = (-mean).exp();
+    if mean >= TAIL_SERIES_BELOW {
+        let mut fallen_short = 0.0;
+        for count in 0..threshold {
+            fallen_short += chance_of_count;
+            chance_of_count *= mean / (count + 1) as f32;
+        }
+        return 1.0 - fallen_short;
+    }
+    for count in 1..=threshold {
+        chance_of_count *= mean / count as f32;
+    }
+    let mut tail = 0.0;
+    for count in threshold + 1..=threshold + TAIL_SERIES_TERMS {
+        tail += chance_of_count;
+        chance_of_count *= mean / count as f32;
+    }
+    tail
 }
 
 /// Draws a count from a Poisson distribution with the given mean, using
@@ -264,13 +335,13 @@ fn poisson_count(mean: f32, bits: u32) -> u32 {
     (mean + mean.sqrt() * normal + 0.5).max(0.0) as u32
 }
 
-/// Development rate of a crystal that absorbed `photons`, per unit of
-/// standard development time. The rate grows with the size of the latent
-/// image, so in standard development a crystal just over the threshold has
-/// only about an even chance of developing; pushing gives those crystals
-/// time to catch up. Crystals one photon short of a latent image develop
-/// slowly, and the rest only fog.
-fn development_rate(stock: &Stock, photons: f32) -> f32 {
+/// The rate at which a crystal that absorbed `photons` starts to develop,
+/// per unit of standard development time. It grows with the size of the
+/// latent image, so in standard development a crystal just over the
+/// threshold has only about an even chance of starting; pushing gives those
+/// crystals time to catch up. Crystals one photon short of a latent image
+/// start slowly, and the rest only fog.
+fn starting_rate(stock: &Stock, photons: f32) -> f32 {
     let threshold = stock.latent_threshold as f32;
     let relative = if photons >= threshold {
         photons - threshold + 1.0
@@ -360,17 +431,17 @@ pub fn inverse_normal_cdf(p: f64) -> f64 {
     }
 }
 
-/// Expected density of each layer against exposure, sampled at
-/// `CURVE_STEPS` points spaced evenly in stops. The GPU reads the
-/// uninhibited curve to estimate where development will exhaust the
-/// developer; the scan reads the inhibited one to find middle grey.
+/// Expected density of each layer of a large neutral patch against
+/// exposure, sampled at `CURVE_STEPS` points spaced evenly in stops. The GPU
+/// reads it to estimate how much inhibitor development will release; the
+/// scan reads it to find middle grey.
 #[derive(Debug, Clone)]
 pub struct Curves {
-    /// `[layer][step]` density with no inhibition.
-    pub free: Vec<[f32; CURVE_STEPS]>,
-    /// `[layer][step]` density of a large uniform patch, where the layer is
-    /// inhibited by its own development and that of the other layers.
+    /// `[layer][step]` density of a large neutral patch.
     pub flat: Vec<[f32; CURVE_STEPS]>,
+    /// `[layer][step]` inhibition of the layer in that patch, from its own
+    /// development and that of the other layers.
+    pub neutral_inhibition: Vec<[f32; CURVE_STEPS]>,
 }
 
 pub const CURVE_STEPS: usize = 64;
@@ -391,19 +462,16 @@ impl Curves {
         // Each step is independent, so spread them over the CPU cores.
         let threads = std::thread::available_parallelism().map_or(4, |count| count.get());
         let steps_per_thread = CURVE_STEPS.div_ceil(threads);
-        let mut free = vec![[0.0; CURVE_STEPS]; layers];
         let mut flat = vec![[0.0; CURVE_STEPS]; layers];
-        let measured: Vec<(usize, [f32; 3], [f32; 3])> = std::thread::scope(|scope| {
+        let mut neutral_inhibition = vec![[0.0; CURVE_STEPS]; layers];
+        let measured: Vec<(usize, [f32; 3])> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..CURVE_STEPS)
                 .step_by(steps_per_thread)
                 .map(|first| {
                     let tables = &tables;
                     scope.spawn(move || {
                         (first..(first + steps_per_thread).min(CURVE_STEPS))
-                            .map(|step| {
-                                let (free, flat) = measure_step(stock, tables, time, step);
-                                (step, free, flat)
-                            })
+                            .map(|step| (step, patch_density(stock, tables, time, curve_exposure(step))))
                             .collect::<Vec<_>>()
                     })
                 })
@@ -413,13 +481,16 @@ impl Curves {
                 .flat_map(|worker| worker.join().expect("a curve thread panicked"))
                 .collect()
         });
-        for (step, step_free, step_flat) in measured {
+        for (step, densities) in measured {
             for layer in 0..layers {
-                free[layer][step] = step_free[layer];
-                flat[layer][step] = step_flat[layer];
+                flat[layer][step] = densities[layer];
+                neutral_inhibition[layer][step] = inhibition_from(stock, layer, &densities);
             }
         }
-        Curves { free, flat }
+        Curves {
+            flat,
+            neutral_inhibition,
+        }
     }
 
     /// Interpolated flat-field density of `layer` at a linear exposure.
@@ -427,9 +498,10 @@ impl Curves {
         interpolate(&self.flat[layer], exposure)
     }
 
-    /// Interpolated uninhibited density of `layer` at a linear exposure.
-    pub fn free_density(&self, layer: usize, exposure: f32) -> f32 {
-        interpolate(&self.free[layer], exposure)
+    /// Interpolated inhibition of `layer` in a large neutral patch given a
+    /// linear exposure.
+    pub fn neutral_inhibition(&self, layer: usize, exposure: f32) -> f32 {
+        interpolate(&self.neutral_inhibition[layer], exposure)
     }
 }
 
@@ -443,25 +515,22 @@ fn interpolate(curve: &[f32; CURVE_STEPS], exposure: f32) -> f32 {
     curve[low] + (curve[high] - curve[low]) * fraction
 }
 
-/// Density of each layer at one curve step, without inhibition and with the
-/// inhibition a large uniform patch causes.
-fn measure_step(stock: &Stock, tables: &[Vec<SizeTable>], time: f32, step: usize) -> ([f32; 3], [f32; 3]) {
-    let exposure = curve_exposure(step);
-    let layers = stock.layer_count();
-    let mut uninhibited = [0.0f32; 3];
-    for (layer, density) in uninhibited[..layers].iter_mut().enumerate() {
+/// Density of each layer of a large neutral patch given `exposure`, where
+/// 0.18 is middle grey. Datasheets measure their curves on such patches, so
+/// this is what calibration fits, and inhibition is counted from the level
+/// such a patch has.
+pub fn patch_density(stock: &Stock, tables: &[Vec<SizeTable>], time: f32, exposure: f32) -> [f32; 3] {
+    let mut densities = [0.0f32; 3];
+    for (layer, density) in densities[..stock.layer_count()].iter_mut().enumerate() {
         *density = mean_density(stock, tables, time, layer, exposure, 0.0);
     }
-    // Inhibition comes from the expected (uninhibited) density, as on the
-    // GPU, so one pass gives the same answer the GPU would.
-    let mut inhibited = [0.0f32; 3];
-    for (layer, density) in inhibited[..layers].iter_mut().enumerate() {
-        let inhibition = inhibition_from(stock, layer, &uninhibited);
-        *density = mean_density(stock, tables, time, layer, exposure, inhibition);
-    }
-    (uninhibited, inhibited)
+    densities
 }
 
+/// The fraction by which development in `layer` is slowed where the
+/// expected densities of the layers, spread as far as inhibitors diffuse,
+/// are `densities`. Development changes with how far this is from its value
+/// in a large neutral patch.
 pub fn inhibition_from(stock: &Stock, layer: usize, densities: &[f32; 3]) -> f32 {
     let row = stock.adjacency.inhibition[layer];
     row[0] * densities[0] + row[1] * densities[1] + row[2] * densities[2]
@@ -520,6 +589,49 @@ mod tests {
         check_poisson_mean_and_variance(200.0);
     }
 
+    /// The chance of starting, summed over photon counts one by one.
+    fn starting_probability_by_summing(stock: &Stock, time: f32, mean_photons: f64, inhibition: f32) -> f64 {
+        let pace = (remaining_speed(inhibition) * time) as f64;
+        let mut chance_of_count = (-mean_photons).exp();
+        let mut total = 0.0;
+        for count in 0..2000 {
+            let rate = starting_rate(stock, count as f32) as f64;
+            total += chance_of_count * (1.0 - (-rate * pace).exp());
+            chance_of_count *= mean_photons / (count + 1) as f64;
+        }
+        total
+    }
+
+    #[test]
+    fn starting_probability_matches_a_sum_over_photon_counts() {
+        let stock = stock::by_name("sodium500t").expect("sodium500t exists");
+        for time in [0.5, 1.0, 3.0] {
+            for inhibition in [0.0, 0.3] {
+                for mean_photons in [0.0, 0.01, 0.3, 1.9, 2.0, 2.1, 4.0, 11.9, 12.1, 40.0, 300.0] {
+                    let closed = starting_probability(stock, time, mean_photons, inhibition) as f64;
+                    let summed =
+                        starting_probability_by_summing(stock, time, mean_photons as f64, inhibition);
+                    assert!(
+                        (closed - summed).abs() < 2e-6 + 1e-5 * summed,
+                        "{closed} against {summed} at {mean_photons} photons, time {time}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_started_crystal_forms_more_dye_given_longer() {
+        let stock = stock::by_name("sodium500t").expect("sodium500t exists");
+        let standard_time = development_time(stock.kind, 0.0);
+        let standard = relative_growth(stock, standard_time, 0.0);
+        let twice_as_long = relative_growth(stock, 2.0 * standard_time, 0.0);
+        let inhibited = relative_growth(stock, standard_time, 0.3);
+        assert_eq!(standard, 1.0);
+        assert!(twice_as_long > 1.5, "developed twice as long: {twice_as_long}");
+        assert!(inhibited < 0.8, "inhibited by 0.3: {inhibited}");
+    }
+
     #[test]
     fn developed_pixels_average_to_the_expected_density() {
         let stock = stock::by_name("sodium500t").expect("sodium500t exists");
@@ -573,8 +685,8 @@ mod tests {
     fn pushing_raises_density_at_middle_grey() {
         let stock = stock::by_name("sodium500t").expect("sodium500t exists");
         let tables = size_tables(stock);
-        let normal = mean_density(stock, &tables, development_time(0.0), 1, GREY, 0.0);
-        let pushed = mean_density(stock, &tables, development_time(2.0), 1, GREY, 0.0);
+        let normal = mean_density(stock, &tables, development_time(stock.kind, 0.0), 1, GREY, 0.0);
+        let pushed = mean_density(stock, &tables, development_time(stock.kind, 2.0), 1, GREY, 0.0);
         assert!(pushed > normal + 0.05, "normal {normal}, pushed {pushed}");
     }
 }

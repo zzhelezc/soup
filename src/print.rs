@@ -869,7 +869,7 @@ mod tests {
     /// comes out neutral, with middle grey at the material's grey.
     fn check_grey_scale(material: &'static Material) {
         let stock = portra400();
-        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        let curves = Curves::measure(stock, crate::film::development_time(stock.kind, 0.0));
         let params = one_pixel_params(material, &curves, 0.0, [0.0; 3]);
         for stops in [-4.0f32, -2.0, 0.0, 2.0, 4.0] {
             let rgb = print_pixel(
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn print_film_is_more_contrasty_than_paper() {
         let stock = portra400();
-        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        let curves = Curves::measure(stock, crate::film::development_time(stock.kind, 0.0));
         // How many times brighter a stop over grey prints than a stop
         // under, in green.
         let contrast = |material: &'static Material| {
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn a_brighter_print_exposure_prints_lighter() {
         let stock = portra400();
-        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        let curves = Curves::measure(stock, crate::film::development_time(stock.kind, 0.0));
         let normal = one_pixel_params(&PAPER, &curves, 0.0, [0.0; 3]);
         let brighter = one_pixel_params(&PAPER, &curves, 1.0, [0.0; 3]);
         let grey = layer_densities(&curves, GREY);
@@ -965,7 +965,7 @@ mod tests {
     /// `tint` printer points.
     fn timed_grey(material: &'static Material, warmth: f32, tint: f32) -> [f32; 3] {
         let stock = portra400();
-        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        let curves = Curves::measure(stock, crate::film::development_time(stock.kind, 0.0));
         let lights = printer_lights(warmth, tint);
         let params = one_pixel_params(material, &curves, 0.0, lights);
         print_pixel(material, &params, layer_densities(&curves, GREY))
@@ -1007,7 +1007,7 @@ mod tests {
     /// the CPU, and checks they agree.
     fn check_gpu_print(material: &'static Material) {
         let stock = portra400();
-        let curves = Curves::measure(stock, crate::film::development_time(0.0));
+        let curves = Curves::measure(stock, crate::film::development_time(stock.kind, 0.0));
         let exposures = [GREY / 16.0, GREY / 2.0, GREY, GREY * 4.0, GREY * 30.0];
         // One pixel per exposure, with the layers pulled apart to give it a
         // colour.

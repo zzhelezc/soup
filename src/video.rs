@@ -736,12 +736,18 @@ pub enum Rendered {
 
 /// The longest side, in pixels, that `clip`'s frames are developed at
 /// with `settings`: the clip's own, or fewer where its pixels would be
-/// finer than the stock's scan spread, the blur its dye clouds, emulsion
-/// and a scanner give the picture together. Finer pixels hold no more of
-/// the film's detail or grain, so a small frame such as Super 8 develops
+/// finer than the blur that scattering in the stock's sharpest layer and a
+/// scanner give the picture together. Finer pixels hold no more of the
+/// film's detail and
+/// hardly any more of its grain, so a small frame such as Super 8 develops
 /// much faster at this size and is scaled back up for the same picture.
 pub fn developed_longest(clip: &Clip, settings: &Settings) -> usize {
-    let resolved = settings.frame_long_mm * 1000.0 / settings.stock.scan_spread_um;
+    let stock = settings.stock;
+    let scatter_um = (0..stock.layer_count())
+        .map(|layer| stock.scatter_um(layer))
+        .fold(f32::INFINITY, f32::min);
+    let spread_um = scatter_um.hypot(stock.scan_spread_um);
+    let resolved = settings.frame_long_mm * 1000.0 / spread_um;
     (resolved.ceil() as usize).min(clip.width.max(clip.height))
 }
 

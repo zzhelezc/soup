@@ -8,8 +8,8 @@ using namespace metal;
 // These match the constants of the same names in film.rs.
 constant uint SIZE_CLASSES = 32;
 constant uint MAX_EMULSIONS = 3;
-constant float PHOTONS_EXACT_BELOW = 12.0;
-constant uint PHOTONS_MAX_COUNT = 40;
+constant float TAIL_SERIES_BELOW = 2.0;
+constant uint TAIL_SERIES_TERMS = 12;
 constant float COUNT_EXACT_BELOW = 30.0;
 constant uint COUNT_MAX = 100;
 constant float GREY = 0.18;
@@ -154,8 +154,18 @@ struct ExpectedParams {
     float curve_step_stops;
 };
 
-// Looks up the density each layer would reach without inhibition. The
-// inhibitor model spreads it to find where developer will be exhausted.
+// Reads a curve sampled against exposure at `steps` points spaced evenly in
+// stops. See interpolate in film.rs.
+static float curve_at(device const float *curve, float light, uint steps, float lowest_stop, float step_stops) {
+    float stops = log2(max(light, 1e-12) / GREY);
+    float step = clamp((stops - lowest_stop) / step_stops, 0.0, float(steps - 1));
+    uint low = uint(step);
+    uint high = min(low + 1, steps - 1);
+    return mix(curve[low], curve[high], step - float(low));
+}
+
+// Looks up the density each layer would reach in a large neutral patch. The
+// inhibitor model spreads it to find how much inhibitor reaches each pixel.
 kernel void expected_density(
     device const float *exposure [[buffer(0)]],
     device const float *glow [[buffer(1)]],
@@ -176,12 +186,8 @@ kernel void expected_density(
     for (uint layer = 0; layer < p.layers; layer++) {
         float light = exposure[layer * plane + index]
             + sample_plane(glow + layer * glow_plane, p.glow_width, p.glow_height, glow_x, glow_y);
-        float stops = log2(max(light, 1e-12) / GREY);
-        float step = clamp((stops - p.curve_lowest_stop) / p.curve_step_stops, 0.0, float(p.curve_steps - 1));
-        uint low = uint(step);
-        uint high = min(low + 1, p.curve_steps - 1);
-        device const float *curve = curves + layer * p.curve_steps;
-        expected[layer * plane + index] = mix(curve[low], curve[high], step - float(low));
+        expected[layer * plane + index] = curve_at(
+            curves + layer * p.curve_steps, light, p.curve_steps, p.curve_lowest_stop, p.curve_step_stops);
     }
 }
 
@@ -207,6 +213,7 @@ struct DevelopParams {
     float develop_rate;
     float sub_latent_rate;
     float fog_rate;
+    float growth_rate;
     float time;
     float pixel_area_um2;
     uint glow_width;
@@ -217,9 +224,12 @@ struct DevelopParams {
     uint inhibition_height;
     float inhibition_factor;
     uint first_row;
+    uint curve_steps;
+    float curve_lowest_stop;
+    float curve_step_stops;
 };
 
-static float development_rate(float photons, constant DevelopParams &p) {
+static float starting_rate(float photons, constant DevelopParams &p) {
     float threshold = float(p.latent_threshold);
     float relative;
     if (photons >= threshold) {
@@ -232,19 +242,47 @@ static float development_rate(float photons, constant DevelopParams &p) {
     return p.develop_rate * relative;
 }
 
-// Chance that a crystal develops, given the photons it is expected to
-// absorb. See development_probability in film.rs.
-static float development_probability(float mean_photons, float remaining_speed, constant DevelopParams &p) {
-    if (mean_photons >= PHOTONS_EXACT_BELOW) {
-        return 1.0 - exp(-development_rate(mean_photons, p) * remaining_speed * p.time);
+// Chance that a Poisson count is `threshold` or more. See poisson_tail in
+// film.rs.
+static float poisson_tail(float mean, uint threshold) {
+    float chance_of_count = exp(-mean);
+    if (mean >= TAIL_SERIES_BELOW) {
+        float fallen_short = 0.0;
+        for (uint count = 0; count < threshold; count++) {
+            fallen_short += chance_of_count;
+            chance_of_count *= mean / float(count + 1);
+        }
+        return 1.0 - fallen_short;
     }
+    for (uint count = 1; count <= threshold; count++) {
+        chance_of_count *= mean / float(count);
+    }
+    float tail = 0.0;
+    for (uint count = threshold + 1; count <= threshold + TAIL_SERIES_TERMS; count++) {
+        tail += chance_of_count;
+        chance_of_count *= mean / float(count);
+    }
+    return tail;
+}
+
+// Chance that a crystal starts to develop, given the photons it is expected
+// to absorb. See starting_probability in film.rs.
+static float starting_probability(float mean_photons, float remaining_speed, constant DevelopParams &p) {
+    uint threshold = p.latent_threshold;
+    float pace = remaining_speed * p.time;
+
+    float fallen_short = 0.0;
     float chance_of_count = exp(-mean_photons);
-    float total = chance_of_count * (1.0 - exp(-development_rate(0.0, p) * remaining_speed * p.time));
-    for (uint count = 1; count <= PHOTONS_MAX_COUNT; count++) {
-        chance_of_count *= mean_photons / float(count);
-        total += chance_of_count * (1.0 - exp(-development_rate(float(count), p) * remaining_speed * p.time));
+    for (uint count = 0; count < threshold; count++) {
+        fallen_short += chance_of_count * (1.0 - exp(-starting_rate(float(count), p) * pace));
+        chance_of_count *= mean_photons / float(count + 1);
     }
-    return total;
+
+    float unstarted = exp(-p.develop_rate * pace);
+    float yet_to_start = pow(unstarted, 1.0 - float(threshold))
+        * exp(-mean_photons * (1.0 - unstarted))
+        * poisson_tail(mean_photons * unstarted, threshold);
+    return max(fallen_short + poisson_tail(mean_photons, threshold) - yet_to_start, 0.0);
 }
 
 // Draws a count from a Poisson distribution. See poisson_count in film.rs.
@@ -275,9 +313,10 @@ kernel void develop(
     device const float *exposure [[buffer(0)]],
     device const float *glow [[buffer(1)]],
     device const float *inhibition [[buffer(2)]],
-    device const Emulsion *emulsions [[buffer(3)]],
-    device float *density [[buffer(4)]],
-    constant DevelopParams &p [[buffer(5)]],
+    device const float *neutral_inhibition [[buffer(3)]],
+    device const Emulsion *emulsions [[buffer(4)]],
+    device float *density [[buffer(5)]],
+    constant DevelopParams &p [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]])
 {
     uint x = gid.x;
@@ -296,11 +335,20 @@ kernel void develop(
 
     float inhibition_x = (float(x) + 0.5) / p.inhibition_factor - 0.5;
     float inhibition_y = (float(y) + 0.5) / p.inhibition_factor - 0.5;
+    // Inhibition is counted from what a large neutral patch given this
+    // light would have. See Site in film.rs.
     float slowing = sample_plane(
         inhibition + layer * p.inhibition_width * p.inhibition_height,
-        p.inhibition_width, p.inhibition_height, inhibition_x, inhibition_y);
+        p.inhibition_width, p.inhibition_height, inhibition_x, inhibition_y)
+        - curve_at(
+            neutral_inhibition + layer * p.curve_steps, light,
+            p.curve_steps, p.curve_lowest_stop, p.curve_step_stops);
 
-    float remaining_speed = 1.0 - clamp(slowing, 0.0, 0.95);
+    float remaining_speed = max(1.0 - slowing, 0.05);
+    // Dye per started crystal, as a multiple of what standard development
+    // (time 1) of a large neutral patch gives. See relative_growth in
+    // film.rs.
+    float relative_growth = (1.0 - exp(-p.growth_rate * remaining_speed * p.time)) / (1.0 - exp(-p.growth_rate));
     float total = 0.0;
     for (uint e = 0; e < p.emulsion_counts[layer]; e++) {
         device const Emulsion &emulsion = emulsions[layer * MAX_EMULSIONS + e];
@@ -308,12 +356,12 @@ kernel void develop(
         float expected_count = emulsion.crystals_per_um2 * p.pixel_area_um2;
         float expected_per_class = expected_count / float(SIZE_CLASSES);
         float photons_per_um2 = light / GREY * p.photons_per_um2_at_grey * emulsion.sensitivity;
-        float density_per_um2 = emulsion.dmax / (emulsion.mean_area * expected_count);
+        float density_per_um2 = emulsion.dmax / (emulsion.mean_area * expected_count) * relative_growth;
 
         for (uint class_index = 0; class_index < SIZE_CLASSES; class_index++) {
             uint bits = hash(stream ^ (class_index * 0x9E3779B9u));
             float area = emulsion.areas[class_index];
-            float probability = development_probability(photons_per_um2 * area, remaining_speed, p);
+            float probability = starting_probability(photons_per_um2 * area, remaining_speed, p);
             uint developed = poisson_count(expected_per_class * probability, bits);
             total += float(developed) * area * density_per_um2;
         }
@@ -322,7 +370,8 @@ kernel void develop(
 }
 
 // ---------------------------------------------------------------------------
-// Dye clouds: a separable Gaussian over each layer's density
+// Blurs: light scattering in the emulsion, over each layer's exposure, and
+// the scanner's optics, a separable Gaussian over each layer's density
 
 struct BlurParams {
     uint width;
@@ -365,6 +414,35 @@ kernel void blur_columns(
     for (int offset = -int(p.radius); offset <= int(p.radius); offset++) {
         int y = clamp(int(gid.y) + offset, 0, int(p.height) - 1);
         total += layer[y * p.width + gid.x] * weights[offset + int(p.radius)];
+    }
+    destination[gid.z * p.width * p.height + gid.y * p.width + gid.x] = total;
+}
+
+// Spreads each pixel's light over the pixels around it. `weights` holds a
+// square of 2 * radius + 1 pixels a side for each layer, row by row. The
+// squares are not separable.
+kernel void scatter(
+    device const float *source [[buffer(0)]],
+    device float *destination [[buffer(1)]],
+    device const float *weights [[buffer(2)]],
+    constant BlurParams &p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height || gid.z >= p.layers) {
+        return;
+    }
+    device const float *layer = source + gid.z * p.width * p.height;
+    int radius = int(p.radius);
+    int side = 2 * radius + 1;
+    device const float *square = weights + gid.z * side * side;
+    float total = 0.0;
+    for (int down = -radius; down <= radius; down++) {
+        int y = clamp(int(gid.y) + down, 0, int(p.height) - 1);
+        device const float *row = square + (down + radius) * side;
+        for (int across = -radius; across <= radius; across++) {
+            int x = clamp(int(gid.x) + across, 0, int(p.width) - 1);
+            total += layer[y * p.width + x] * row[across + radius];
+        }
     }
     destination[gid.z * p.width * p.height + gid.y * p.width + gid.x] = total;
 }

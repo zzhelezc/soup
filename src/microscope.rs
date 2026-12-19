@@ -10,7 +10,6 @@
 
 use crate::develop::Developed;
 use crate::film::{self, Development};
-use crate::gpu;
 use crate::stock::{Kind, Stock};
 
 /// Length of the scale bar, in micrometres.
@@ -59,9 +58,6 @@ pub fn render(stock: &Stock, frame: &Developed, view: &View) -> Picture {
     let region_height = (region_bottom - region_top) * magnify;
 
     let fields = &frame.fields;
-    // SAFETY: development has finished, so nothing writes the buffer.
-    let exposure = unsafe { gpu::floats(&fields.exposure) };
-    let plane = frame.width * frame.height;
     let tables = film::size_tables(stock);
     let development = Development {
         time: fields.time,
@@ -77,15 +73,7 @@ pub fn render(stock: &Stock, frame: &Developed, view: &View) -> Picture {
     for y in region_top..region_bottom {
         for x in region_left..region_right {
             for (layer, canvases) in groups.iter_mut().enumerate() {
-                let light = exposure[layer * plane + y * frame.width + x] + fields.glow.sample(layer, x, y);
-                let slowing = fields.inhibition.sample(layer, x, y);
-                let site = film::Site {
-                    x: x as u32,
-                    y: y as u32,
-                    layer,
-                    exposure: light,
-                    inhibition: slowing,
-                };
+                let site = frame.site(layer, x, y);
                 film::for_each_developed(stock, &tables, &development, &site, |developed| {
                     let diameter = (4.0 * developed.area / std::f32::consts::PI).sqrt();
                     let (u, v) = developed.position;

@@ -19,6 +19,82 @@ under **Changed**. The version lives in `Cargo.toml` alone, and
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-19
+
+### Changed
+
+- Development is progressive: a crystal that has started to develop forms
+  more dye the longer the film is in the developer. `--push` and `--pull`
+  now change contrast as well as speed, where before a two-stop push raised
+  contrast by under 2%. A black-and-white film gains about 40% in contrast
+  for each stop of push, which is what the Tri-X and T-Max 100 sheets show
+  for 45% longer in D-76.
+- A colour negative's developer time grows by 15% for each stop of push, as
+  Kodak's C-41 instructions say, in place of the 45% black and white keeps.
+  A stop of push gives it about 14% more contrast.
+- Inhibitors slow the growth of developing crystals, counted from the level
+  of a large neutral patch. Edges and fine detail are crisper: sharpness
+  now peaks 5% to 10% above 100% between 5 and 20 cycles/mm, as the sheets'
+  curves do, and a saturated colour holds back the other layers a little
+  more.
+- The emulsions of the professional colour negatives (Portra, Vision3,
+  CineStill, Fujifilm Pro, `sodium500t`, `meadow200`) and of every
+  black-and-white stock are fitted to whole characteristic curves traced
+  from the Portra 400, Vision3 500T, Tri-X and T-Max 100 sheets. Their
+  curves have a shorter toe and stay straight for longer: Portra 400's
+  shoulder moves from about five stops over middle grey to past seven.
+  Within three stops of middle grey their negatives change by up to 0.06 in
+  density, and by up to 0.14 five stops over.
+- Sharpness is split in two. Light scattering in the emulsion now blurs the
+  exposure, before development, and only the 2.5 µm blur of the scanner's
+  or printer's optics is applied to the developed film. One blur did both
+  before, so it softened the grain as much as the picture. Grain is now
+  crisper: in a 16-megapixel print it is 1.3 to 1.6 times as strong from
+  pixel to pixel. Its granularity through the sheets' 48 µm aperture is the
+  same.
+- A colour stock's scatter has long tails, where it was a Gaussian, because
+  the Portra 400 and Vision3 500T sheets show modulation falling much more
+  slowly at high frequencies than a Gaussian blur's. Black-and-white stocks
+  keep a Gaussian, which is what the Tri-X sheet shows.
+- The sharpness of `portra400`, `vision3-500t`, `cinestill800t`, `trix400`
+  and `tmax100` is fitted to their sheets' whole MTF curves, where it came
+  from the one frequency at which the green curve crosses 50%. Vision3 500T
+  and Tri-X are a little softer than they were and T-Max 100 is sharper.
+- Each layer of `portra400`, `vision3-500t` and `cinestill800t` has its own
+  sharpness, as on their sheets: Portra 400's red layer is softer than its
+  green and blue, and Vision3 500T's blue layer is softer than its red and
+  green. Other colour stocks keep one sharpness for all three layers.
+- `vision3-500t` and `cinestill800t` are calibrated to ISO 800, where the
+  Vision3 500T sheet's curves put its speed point, in place of 500. At the
+  same exposure index their negatives are about 0.12 denser, with more
+  shadow detail.
+- Every stock is recalibrated. The consumer colour negatives (Gold,
+  UltraMax, Ektar, Fujicolor, Superia) keep their emulsions, and standard
+  development of a large neutral patch gives them the density it did before
+  to within 0.01 for three stops either side of middle grey. `phoenix200`
+  is up to 0.11 thinner in the highlights.
+
+### Fixed
+
+- A stock's characteristic curve no longer rises in small steps. The chance
+  of a crystal developing was worked out one way below 12 expected photons
+  and another above, and jumped by about 4% between them.
+
+### Added
+
+- `soup fit --stock <name>` fits the emulsions a stock shares with others of
+  its kind to the characteristic curves traced from their sheets, and prints
+  them as Rust source for `src/datasheets.rs`.
+- `soup validate` scores the model against the curves in manufacturers'
+  data sheets, beyond the three numbers per layer that calibration fits:
+  whole characteristic curves, granularity at every density, sharpness
+  (MTF) at every frequency and, for black and white, contrast against
+  development time. `--stock` picks stocks and `--detail` prints every
+  point. Curves are compared at equal exposure in lux-seconds, with stops
+  counted from a metered middle grey, and sharpness is the film's alone,
+  without the scanner's blur. Reference curves are traced for
+  `vision3-500t`, `portra400`, `trix400` and `tmax100`.
+
 ## [0.10.0] - 2026-12-18
 
 ### Changed
@@ -242,6 +318,7 @@ The first version.
   **`soup curve`** prints a stock's characteristic curve.
 
 [Unreleased]: #unreleased
+[0.11.0]: #0110---2026-12-19
 [0.10.0]: #0100---2026-12-18
 [0.9.0]: #090---2026-12-18
 [0.8.0]: #080---2026-12-18

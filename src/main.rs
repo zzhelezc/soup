@@ -7,6 +7,7 @@ mod decode;
 mod develop;
 mod edit;
 mod film;
+mod fit;
 mod gpu;
 mod image_file;
 mod microscope;
@@ -14,8 +15,10 @@ mod optics;
 mod plot;
 mod print;
 mod protobuf;
+mod reference;
 mod spectral;
 mod stock;
+mod validate;
 mod video;
 mod view;
 
@@ -154,6 +157,27 @@ enum Command {
         /// Draw the curves as a chart in the terminal instead of a table.
         #[arg(long)]
         plot: bool,
+    },
+    /// Score the model against the curves in manufacturers' data sheets:
+    /// characteristic curves, granularity and sharpness, for the stocks
+    /// whose sheets have been traced.
+    Validate {
+        /// Only these stocks.
+        #[arg(long = "stock")]
+        stocks: Vec<String>,
+        /// Also print every point: what the sheet says and what the model
+        /// gives.
+        #[arg(long)]
+        detail: bool,
+    },
+    /// Fit the emulsions a stock shares with others of its kind to the
+    /// characteristic curves traced from their sheets, and print them as
+    /// Rust source for src/datasheets.rs. Run `soup calibrate` after
+    /// pasting them in.
+    Fit {
+        /// A stock that uses the emulsions to fit.
+        #[arg(long)]
+        stock: String,
     },
 }
 
@@ -392,6 +416,8 @@ fn main() -> Result<()> {
             let stock = find_stock(&stock)?;
             print_curve(stock, push, plot);
         }
+        Command::Validate { stocks, detail } => validate_stocks(&stocks, detail)?,
+        Command::Fit { stock } => fit_structure(&stock)?,
     }
     Ok(())
 }
@@ -773,7 +799,7 @@ fn calibrate_stocks(names: &[String]) -> Result<()> {
 /// Prints `stock`'s characteristic curves, pushed `push` stops, as a
 /// table or, with `plot`, a chart; then each layer's gamma and fog.
 fn print_curve(stock: &stock::Stock, push: f32, plot: bool) {
-    let curves = film::Curves::measure(stock, film::development_time(push));
+    let curves = film::Curves::measure(stock, film::development_time(stock.kind, push));
     let layers = stock.layer_count();
     let stops = |step: usize| film::CURVE_LOWEST_STOP + step as f32 * film::CURVE_STEP_STOPS;
 
@@ -849,4 +875,249 @@ fn print_curve(stock: &stock::Stock, push: f32, plot: bool) {
         print!("  {:>8.3}", curve[0]);
     }
     println!();
+}
+
+/// Scores the named stocks (or every stock with reference curves) against
+/// their data sheets and prints the scoreboard.
+fn validate_stocks(names: &[String], detail: bool) -> Result<()> {
+    let mut references = Vec::new();
+    for name in names {
+        let stock = find_stock(name)?;
+        let Some(reference) = reference::for_stock(stock.name) else {
+            let traced: Vec<_> = reference::ALL.iter().map(|reference| reference.stock).collect();
+            bail!(
+                "{} has no reference curves; the stocks that have them are {}",
+                stock.name,
+                traced.join(", ")
+            );
+        };
+        references.push(reference);
+    }
+    if names.is_empty() {
+        references.extend(reference::ALL);
+    }
+
+    for (index, reference) in references.into_iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        let stock = find_stock(reference.stock)?;
+        let report = validate::validate(stock, reference);
+        print_validation(stock, reference, &report, detail);
+    }
+    Ok(())
+}
+
+/// Fits the emulsions `name` uses to every stock that shares them and has
+/// traced curves, and prints them as Rust source.
+fn fit_structure(name: &str) -> Result<()> {
+    let wanted = find_stock(name)?;
+    let Some(sheet) = datasheets::ALL.iter().find(|sheet| sheet.name == wanted.name) else {
+        bail!("{} has no datasheet", wanted.name);
+    };
+    let calibrations = calibrated::all();
+    let traced: Vec<fit::Traced> = datasheets::ALL
+        .iter()
+        .filter(|other| other.structure == sheet.structure)
+        .filter_map(|other| {
+            let reference = reference::for_stock(other.name)?;
+            let start = calibrations
+                .iter()
+                .find(|calibration| calibration.stock == other.name)
+                .cloned()
+                .unwrap_or_else(|| stock::Calibration::unfitted(other));
+            Some(fit::Traced {
+                sheet: other,
+                reference,
+                start,
+            })
+        })
+        .collect();
+    if traced.is_empty() {
+        bail!(
+            "no stock that shares {}'s emulsions has reference curves; the stocks that have them are {}",
+            sheet.name,
+            reference::ALL.iter().map(|reference| reference.stock).collect::<Vec<_>>().join(", ")
+        );
+    }
+    let names: Vec<&str> = traced.iter().map(|traced| traced.sheet.name).collect();
+    eprintln!("fitting to {}", names.join(", "));
+
+    let fitted = fit::fit(&traced, sheet.structure, |error| eprintln!("  RMS density error {error:.4}"));
+    for ((name, before), after) in names.iter().zip(&fitted.error_before).zip(&fitted.error_after) {
+        eprintln!("{name:<15} RMS density error {before:.3} before, {after:.3} after");
+    }
+    print!("{}", fit::source(&fitted.structure));
+    Ok(())
+}
+
+/// Width of the first column of the scoreboard's tables.
+const SCORE_LABEL_WIDTH: usize = 34;
+
+fn print_validation(
+    stock: &stock::Stock,
+    reference: &reference::Reference,
+    report: &validate::Report,
+    detail: bool,
+) {
+    let width = SCORE_LABEL_WIDTH;
+    let layer_name = |layer: usize| {
+        let name = stock.layers[layer].name;
+        name.split(' ').next().unwrap_or(name)
+    };
+
+    println!("{}, against {}", stock.name, reference.sheet);
+    println!("  0 stops is a metered middle grey: 8.125 lux-seconds over the exposure index");
+
+    println!();
+    let mut heading = format!(
+        "  {:<width$}{:>9}  {:<22}{:<26}",
+        "characteristic curve", "RMS error", "worst error", "at the best exposure"
+    );
+    if stock.kind == stock::Kind::BlackAndWhite {
+        heading.push_str("G-bar: sheet  model");
+    }
+    println!("{}", heading.trim_end());
+    for development in &report.developments {
+        for (layer, curve) in development.layers.iter().enumerate() {
+            let label = match development.minutes {
+                Some(minutes) => format!("{minutes} minutes (model time {:.2})", development.model_time),
+                None => layer_name(layer).to_string(),
+            };
+            let errors = curve.points.iter().map(|score| score.density.error());
+            let worst = curve
+                .points
+                .iter()
+                .max_by(|a, b| a.density.error().abs().total_cmp(&b.density.error().abs()))
+                .expect("a curve has points");
+            let worst = format!("{:+.2} at {:+.2} stops", worst.density.error(), worst.stops);
+            let best = format!(
+                "{:.3} given {:+.2} stops",
+                curve.best_fit.rms_error, curve.best_fit.shift_stops
+            );
+            let mut row = format!(
+                "    {label:<width$}{:>7.3}  {worst:<22}{best:<26}",
+                validate::rms(errors),
+                width = width - 2
+            );
+            if let Some(gradient) = development.average_gradient {
+                row.push_str(&format!("{:>12.2}{:>7.2}", gradient.sheet, gradient.model));
+            }
+            println!("{}", row.trim_end());
+        }
+    }
+    if detail {
+        for development in &report.developments {
+            for (layer, curve) in development.layers.iter().enumerate() {
+                println!();
+                match development.minutes {
+                    Some(minutes) => println!("    {minutes} minutes, density above unexposed film"),
+                    None => println!("    {}, density above unexposed film", layer_name(layer)),
+                }
+                println!("    {:>7}{:>9}{:>9}{:>9}", "stops", "sheet", "model", "error");
+                for score in &curve.points {
+                    println!(
+                        "    {:>+7.2}{:>9.2}{:>9.2}{:>+9.2}",
+                        score.stops,
+                        score.density.sheet,
+                        score.density.model,
+                        score.density.error()
+                    );
+                }
+            }
+        }
+    }
+
+    if !report.granularity.is_empty() {
+        println!();
+        println!("  {:<width$}{:>10}  worst error", "granularity", "mean error");
+    }
+    for (layer, scores) in report.granularity.iter().enumerate() {
+        // Where the model gets as dense as the sheet's film.
+        let reached: Vec<(f32, validate::Compared)> = scores
+            .iter()
+            .filter_map(|score| {
+                let model = score.model?;
+                let rms = validate::Compared {
+                    sheet: score.sheet,
+                    model,
+                };
+                Some((score.net_density, rms))
+            })
+            .collect();
+        let mean = reached
+            .iter()
+            .map(|(_, rms)| rms.relative_error().abs())
+            .sum::<f32>()
+            / reached.len() as f32;
+        let (worst_density, worst) = reached
+            .iter()
+            .max_by(|(_, a), (_, b)| a.relative_error().abs().total_cmp(&b.relative_error().abs()))
+            .expect("the model reaches some of the sheet's densities");
+        print!(
+            "    {:<width$}{:>7.0}%  {:+.0}% at density {:.2}",
+            layer_name(layer),
+            100.0 * mean,
+            100.0 * worst.relative_error(),
+            worst_density,
+            width = width - 2
+        );
+        let beyond = scores.len() - reached.len();
+        if beyond > 0 {
+            print!("; {beyond} of {} densities are beyond the model", scores.len());
+        }
+        println!();
+    }
+    if detail {
+        for (layer, scores) in report.granularity.iter().enumerate() {
+            println!();
+            println!("    {}, RMS granularity x 1000", layer_name(layer));
+            println!("    {:>7}{:>9}{:>9}{:>9}", "density", "sheet", "model", "error");
+            for score in scores {
+                print!("    {:>7.2}{:>9.1}", score.net_density, score.sheet);
+                match score.model {
+                    Some(model) => println!("{model:>9.1}{:>+8.0}%", 100.0 * (model / score.sheet - 1.0)),
+                    None => println!("{:>9}", "-"),
+                }
+            }
+        }
+    }
+
+    println!();
+    println!("  {:<width$}{:>10}  worst error", "sharpness (MTF)", "mean error");
+    for (layer, scores) in report.sharpness.iter().enumerate() {
+        let mean = scores
+            .iter()
+            .map(|score| score.percent.error().abs())
+            .sum::<f32>()
+            / scores.len() as f32;
+        let worst = scores
+            .iter()
+            .max_by(|a, b| a.percent.error().abs().total_cmp(&b.percent.error().abs()))
+            .expect("a sharpness curve has points");
+        println!(
+            "    {:<width$}{:>8.1}  {:+.0} at {} cycles/mm",
+            layer_name(layer),
+            mean,
+            worst.percent.error(),
+            worst.cycles_per_mm,
+            width = width - 2
+        );
+    }
+    if detail {
+        for (layer, scores) in report.sharpness.iter().enumerate() {
+            println!();
+            println!("    {}, response in percent", layer_name(layer));
+            println!("    {:>9}{:>9}{:>9}{:>9}", "cycles/mm", "sheet", "model", "error");
+            for score in scores {
+                println!(
+                    "    {:>9}{:>9.0}{:>9.0}{:>+9.0}",
+                    score.cycles_per_mm,
+                    score.percent.sheet,
+                    score.percent.model,
+                    score.percent.error()
+                );
+            }
+        }
+    }
 }

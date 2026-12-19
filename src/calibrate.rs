@@ -27,7 +27,7 @@ use crate::stock::{Calibration, Kind, Stock};
 /// The ISO 2720 reflected-light meter constant (K = 12.5) times the usual
 /// lens transmission factor (q = 0.65). Middle grey that a meter reads
 /// correctly receives this many lux-seconds divided by the film speed.
-const GREY_EXPOSURE_TIMES_SPEED: f32 = 12.5 * 0.65;
+pub const GREY_EXPOSURE_TIMES_SPEED: f32 = 12.5 * 0.65;
 
 /// Granularity is measured through a 48 µm circular aperture (Kodak and
 /// Fujifilm both use it).
@@ -59,18 +59,22 @@ pub struct LayerMeasurement {
     pub rms_granularity: f32,
 }
 
+/// How far above fog a film's speed point sits: 0.15 for colour negatives
+/// (ISO 5800) and 0.10 for black and white (ISO 6).
+pub fn speed_point_density(kind: Kind) -> f32 {
+    match kind {
+        Kind::ColourNegative => 0.15,
+        Kind::BlackAndWhite => 0.10,
+    }
+}
+
 /// Develops test patches of `stock` and measures it.
 pub fn measure(stock: &Stock) -> Measurement {
-    let time = film::development_time(0.0);
+    let time = film::development_time(stock.kind, 0.0);
     let curves = Curves::measure(stock, time);
     let tables = film::size_tables(stock);
 
-    // Speed points sit this far above fog: 0.15 for colour negatives
-    // (ISO 5800) and 0.10 for black and white (ISO 6).
-    let speed_density = match stock.kind {
-        Kind::ColourNegative => 0.15,
-        Kind::BlackAndWhite => 0.10,
-    };
+    let speed_density = speed_point_density(stock.kind);
 
     let layers: Vec<LayerMeasurement> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..stock.layer_count())
@@ -152,11 +156,7 @@ fn exposure_for_density(curves: &Curves, layer: usize, density: f32) -> f32 {
     GREY * 2f32.powf(stops)
 }
 
-/// RMS granularity of `layer` at a net density of 1.0. A uniform patch is
-/// developed as small pixels and their spread converted to the 48 µm
-/// aperture with Selwyn's law (spread falls with the square root of the
-/// measuring area), which holds because neighbouring pixels share no
-/// crystals.
+/// RMS granularity of `layer` at a net density of 1.0.
 fn granularity(
     stock: &Stock,
     tables: &[Vec<film::SizeTable>],
@@ -164,18 +164,26 @@ fn granularity(
     layer: usize,
     time: f32,
 ) -> f32 {
-    const PIXEL_AREA_UM2: f32 = 100.0;
-    const SIDE: u32 = 64;
-
     let fog = curves.flat[layer][0];
     let exposure = exposure_for_density(curves, layer, fog + GRANULARITY_DENSITY);
-    // The patch is uniform, so each layer is inhibited by the expected
-    // density of all the layers at this exposure.
-    let mut uninhibited = [0.0f32; 3];
-    for (other, density) in uninhibited[..stock.layer_count()].iter_mut().enumerate() {
-        *density = curves.free_density(other, exposure);
-    }
-    let inhibition = film::inhibition_from(stock, layer, &uninhibited);
+    patch_granularity(stock, tables, time, layer, exposure)
+}
+
+/// Diffuse RMS granularity times 1000, through a 48 µm aperture, of a
+/// large neutral patch of `layer` developed at `exposure`. The
+/// patch is developed as small pixels and their spread converted to the
+/// aperture with Selwyn's law (spread falls with the square root of the
+/// measuring area), which holds because neighbouring pixels share no
+/// crystals.
+pub fn patch_granularity(
+    stock: &Stock,
+    tables: &[Vec<film::SizeTable>],
+    time: f32,
+    layer: usize,
+    exposure: f32,
+) -> f32 {
+    const PIXEL_AREA_UM2: f32 = 100.0;
+    const SIDE: u32 = 64;
 
     let development = Development {
         time,
@@ -191,7 +199,7 @@ fn granularity(
                 y,
                 layer,
                 exposure,
-                inhibition,
+                inhibition: 0.0,
             };
             let density = film::develop_pixel(stock, tables, &development, &site) as f64;
             sum += density;

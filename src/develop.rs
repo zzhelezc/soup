@@ -1,6 +1,7 @@
-//! Runs one frame through the whole process: exposure, halation, the
-//! developer's adjacency effects, crystal-by-crystal development, dye
-//! clouds, and the print (on paper, or by a scanner).
+//! Runs one frame through the whole process: exposure, scattering in the
+//! emulsion, halation, the developer's adjacency effects,
+//! crystal-by-crystal development, the blur of the scanner's optics, and
+//! the print (on paper, or by a scanner).
 
 use std::time::{Duration, Instant};
 
@@ -130,15 +131,39 @@ pub struct Developed {
 /// The light and inhibition each pixel's crystals saw, and the density they
 /// left.
 pub struct Fields {
+    /// The stock's curves at this development.
+    pub curves: Curves,
     pub exposure: Buffer,
     /// Density of each layer after the scan spread. Only the GPU-vs-CPU test
     /// reads it back.
     #[cfg_attr(not(test), allow(dead_code))]
     pub density: Buffer,
     pub glow: Grid,
+    /// Inhibition from the development expected nearby. Development at a
+    /// pixel changes with how far this is from the inhibition of a large
+    /// neutral patch given the pixel's light.
     pub inhibition: Grid,
     pub time: f32,
     pub seed: u32,
+}
+
+impl Developed {
+    /// The light and inhibition the crystals of `layer` behind the pixel at
+    /// (`x`, `y`) developed under, as the `develop` kernel works them out.
+    pub fn site(&self, layer: usize, x: usize, y: usize) -> film::Site {
+        let fields = &self.fields;
+        // SAFETY: development has finished, so nothing writes the buffer.
+        let exposure = unsafe { gpu::floats(&fields.exposure) };
+        let light = exposure[(layer * self.height + y) * self.width + x] + fields.glow.sample(layer, x, y);
+        film::Site {
+            x: x as u32,
+            y: y as u32,
+            layer,
+            exposure: light,
+            inhibition: fields.inhibition.sample(layer, x, y)
+                - fields.curves.neutral_inhibition(layer, light),
+        }
+    }
 }
 
 /// A reduced-resolution field, `factor` full pixels per cell.
@@ -246,6 +271,7 @@ struct DevelopParams {
     develop_rate: f32,
     sub_latent_rate: f32,
     fog_rate: f32,
+    growth_rate: f32,
     time: f32,
     pixel_area_um2: f32,
     glow_width: u32,
@@ -255,6 +281,9 @@ struct DevelopParams {
     inhibition_height: u32,
     inhibition_factor: f32,
     first_row: u32,
+    curve_steps: u32,
+    curve_lowest_stop: f32,
+    curve_step_stops: f32,
 }
 
 #[repr(C)]
@@ -296,19 +325,25 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     let layers = stock.layer_count();
     let pitch_um = settings.frame_long_mm * 1000.0 / width.max(height) as f32;
     let pixel_area_um2 = pitch_um * pitch_um;
-    let time = film::development_time(settings.push_stops);
+    let time = film::development_time(stock.kind, settings.push_stops);
 
     let started = Instant::now();
     let curves = Curves::measure(stock, time);
     report.curves = started.elapsed();
 
-    // 1. Expose: scene light to per-layer exposure, then two reduced copies
-    //    for the halation and inhibition networks.
+    // 1. Expose: scene light to per-layer exposure, scattered as the
+    //    emulsion scatters it, then two reduced copies for the halation
+    //    and inhibition networks.
     let started = Instant::now();
     let scene_buffer = gpu.floats(pixels * 4)?;
     // SAFETY: the buffer is new and no GPU work uses it yet.
     unsafe { gpu::floats_mut(&scene_buffer)[..pixels * 4].copy_from_slice(&scene.pixels) };
+    let unscattered = gpu.floats(layers * pixels)?;
     let exposure = gpu.floats(layers * pixels)?;
+    let scatter = scatter_weights(stock, pitch_um);
+    let scatter_buffer = gpu.floats(scatter.len())?;
+    // SAFETY: new buffer.
+    unsafe { gpu::floats_mut(&scatter_buffer)[..scatter.len()].copy_from_slice(&scatter) };
 
     let glow_factor = reduction(stock.halation.near_um, pitch_um);
     let inhibition_factor = reduction(stock.adjacency.diffusion_um, pitch_um);
@@ -334,9 +369,24 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     gpu.dispatch(
         &commands,
         &gpu.expose,
-        &[&scene_buffer, &exposure],
+        &[&scene_buffer, &unscattered],
         &expose,
         [width, height, 1],
+    )?;
+    let scatter = BlurParams {
+        width: width as u32,
+        height: height as u32,
+        layers: layers as u32,
+        // Each layer's weights are a square of 2 * radius + 1 pixels a
+        // side.
+        radius: ((scatter.len() / layers).isqrt() / 2) as u32,
+    };
+    gpu.dispatch(
+        &commands,
+        &gpu.scatter,
+        &[&unscattered, &exposure, &scatter_buffer],
+        &scatter,
+        [width, height, layers],
     )?;
     for (target, reduced) in [(&halation_input, &glow), (&inhibition_exposure, &inhibition)] {
         let params = DownsampleParams {
@@ -357,6 +407,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     }
     gpu::finish(&commands, "exposing the film")?;
     drop(scene_buffer);
+    drop(unscattered);
     report.exposure = started.elapsed();
 
     // 2. Halation, on the Neural Engine.
@@ -381,14 +432,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     //    Engine.
     let started = Instant::now();
     let expected = gpu.floats(layers * inhibition.width * inhibition.height)?;
-    let free_curves = gpu.floats(layers * film::CURVE_STEPS)?;
-    // SAFETY: new buffer.
-    unsafe {
-        let values = gpu::floats_mut(&free_curves);
-        for (layer, curve) in curves.free.iter().enumerate() {
-            values[layer * film::CURVE_STEPS..(layer + 1) * film::CURVE_STEPS].copy_from_slice(curve);
-        }
-    }
+    let flat_curves = curve_buffer(gpu, &curves.flat)?;
     let commands = gpu.command_buffer()?;
     let params = ExpectedParams {
         width: inhibition.width as u32,
@@ -404,7 +448,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     gpu.dispatch(
         &commands,
         &gpu.expected_density,
-        &[&inhibition_exposure, &glow.buffer, &free_curves, &expected],
+        &[&inhibition_exposure, &glow.buffer, &flat_curves, &expected],
         &params,
         [inhibition.width, inhibition.height, 1],
     )?;
@@ -441,6 +485,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     // 4. Develop every crystal, band by band.
     let started = Instant::now();
     let emulsions = emulsion_buffer(gpu, stock)?;
+    let neutral_inhibition = curve_buffer(gpu, &curves.neutral_inhibition)?;
     let density = gpu.floats(layers * pixels)?;
     let mut emulsion_counts = [0u32; 3];
     let mut crystals_per_pixel = 0.0f64;
@@ -467,6 +512,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
             develop_rate: stock.develop_rate,
             sub_latent_rate: stock.sub_latent_rate,
             fog_rate: stock.fog_rate,
+            growth_rate: stock.growth_rate,
             time,
             pixel_area_um2,
             glow_width: glow.width as u32,
@@ -476,12 +522,22 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
             inhibition_height: inhibition.height as u32,
             inhibition_factor: inhibition.factor as f32,
             first_row: first_row as u32,
+            curve_steps: film::CURVE_STEPS as u32,
+            curve_lowest_stop: film::CURVE_LOWEST_STOP,
+            curve_step_stops: film::CURVE_STEP_STOPS,
         };
         let commands = gpu.command_buffer()?;
         gpu.dispatch(
             &commands,
             &gpu.develop,
-            &[&exposure, &glow.buffer, &inhibition.buffer, &emulsions, &density],
+            &[
+                &exposure,
+                &glow.buffer,
+                &inhibition.buffer,
+                &neutral_inhibition,
+                &emulsions,
+                &density,
+            ],
             &params,
             [width, rows, layers],
         )?;
@@ -493,32 +549,32 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
     }
     report.development = started.elapsed();
 
-    // 5. Spread the dye the way the emulsion and scanner optics do, then
-    //    print or scan.
+    // 5. Blur the density the way the optics that scan or print it do,
+    //    then print or scan.
     let started = Instant::now();
     let commands = gpu.command_buffer()?;
-    let cloud = gaussian_weights(stock.scan_spread_um / pitch_um);
-    let weights = gpu.floats(cloud.len())?;
+    let optics = gaussian_weights(stock.scan_spread_um / pitch_um);
+    let weights = gpu.floats(optics.len())?;
     // SAFETY: new buffer.
-    unsafe { gpu::floats_mut(&weights)[..cloud.len()].copy_from_slice(&cloud) };
-    let clouded = gpu.floats(layers * pixels)?;
+    unsafe { gpu::floats_mut(&weights)[..optics.len()].copy_from_slice(&optics) };
+    let rows_blurred = gpu.floats(layers * pixels)?;
     let blur = BlurParams {
         width: width as u32,
         height: height as u32,
         layers: layers as u32,
-        radius: (cloud.len() / 2) as u32,
+        radius: (optics.len() / 2) as u32,
     };
     gpu.dispatch(
         &commands,
         &gpu.blur_rows,
-        &[&density, &clouded, &weights],
+        &[&density, &rows_blurred, &weights],
         &blur,
         [width, height, layers],
     )?;
     gpu.dispatch(
         &commands,
         &gpu.blur_columns,
-        &[&clouded, &density, &weights],
+        &[&rows_blurred, &density, &weights],
         &blur,
         [width, height, layers],
     )?;
@@ -613,6 +669,7 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
         printed,
         negative,
         fields: Fields {
+            curves,
             exposure,
             density,
             glow,
@@ -627,11 +684,11 @@ pub fn develop(gpu: &Gpu, models: &mut Models, scene: &Scene, settings: &Setting
 /// Reads the negative's density the way a scanner meters it and returns the
 /// frame's typical exposure in stops from middle grey. It reads the green
 /// record (or the only record), turns each cell's density back into stops
-/// through the uninhibited curve, and takes the median, so a night sky or a
+/// through the flat-field curve, and takes the median, so a night sky or a
 /// few lamps don't swing it.
 fn meter(stock: &Stock, curves: &Curves, expected: &[f32], cells: usize) -> f32 {
     let layer = if stock.layer_count() == 3 { 1 } else { 0 };
-    let curve = &curves.free[layer];
+    let curve = &curves.flat[layer];
     let mut stops: Vec<f32> = expected[layer * cells..(layer + 1) * cells]
         .iter()
         .map(|&density| {
@@ -675,6 +732,17 @@ fn grid(gpu: &Gpu, layers: usize, width: usize, height: usize, factor: usize) ->
     })
 }
 
+/// A buffer holding one curve per layer, one after another.
+fn curve_buffer(gpu: &Gpu, curves: &[[f32; film::CURVE_STEPS]]) -> Result<Buffer> {
+    let buffer = gpu.floats(curves.len() * film::CURVE_STEPS)?;
+    // SAFETY: the buffer is new and no GPU work uses it yet.
+    let values = unsafe { gpu::floats_mut(&buffer) };
+    for (layer, curve) in curves.iter().enumerate() {
+        values[layer * film::CURVE_STEPS..(layer + 1) * film::CURVE_STEPS].copy_from_slice(curve);
+    }
+    Ok(buffer)
+}
+
 fn emulsion_buffer(gpu: &Gpu, stock: &Stock) -> Result<Buffer> {
     let tables = film::size_tables(stock);
     let buffer = gpu.bytes(stock.layer_count() * MAX_EMULSIONS * size_of::<GpuEmulsion>())?;
@@ -702,8 +770,8 @@ fn emulsion_buffer(gpu: &Gpu, stock: &Stock) -> Result<Buffer> {
     Ok(buffer)
 }
 
-/// A normalised Gaussian reaching three sigma either side, for the dye
-/// cloud blur. Below a tenth of a pixel it is a single tap.
+/// A normalised Gaussian reaching three sigma either side. Below a tenth
+/// of a pixel it is a single tap.
 fn gaussian_weights(sigma: f32) -> Vec<f32> {
     if sigma < 0.1 {
         return vec![1.0];
@@ -717,6 +785,43 @@ fn gaussian_weights(sigma: f32) -> Vec<f32> {
         *weight /= total;
     }
     weights
+}
+
+/// The weights with which each layer scatters a pixel's light over the
+/// pixels around it. Every layer has a square of the same size, row by row,
+/// with the pixel itself in the middle, and each square sums to 1.
+fn scatter_weights(stock: &Stock, pitch_um: f32) -> Vec<f32> {
+    // The share of each of a layer's Gaussians, and its weights along one
+    // axis.
+    let layers: Vec<Vec<(f32, Vec<f32>)>> = (0..stock.layer_count())
+        .map(|layer| {
+            stock
+                .scatter(layer)
+                .iter()
+                .map(|part| (part.share, gaussian_weights(part.sigma_um / pitch_um)))
+                .collect()
+        })
+        .collect();
+    let radius = layers
+        .iter()
+        .flatten()
+        .map(|(_, weights)| weights.len() / 2)
+        .max()
+        .expect("a layer's scatter has at least one Gaussian");
+    let side = 2 * radius + 1;
+    let mut squares = vec![0.0; layers.len() * side * side];
+    for (parts, square) in layers.iter().zip(squares.chunks_mut(side * side)) {
+        for (share, weights) in parts {
+            // A narrower Gaussian's weights go in the middle of the square.
+            let margin = radius - weights.len() / 2;
+            for (y, down) in weights.iter().enumerate() {
+                for (x, across) in weights.iter().enumerate() {
+                    square[(margin + y) * side + margin + x] += share * (down * across);
+                }
+            }
+        }
+    }
+    squares
 }
 
 /// Finds where middle grey lands on each scanner channel and how steep the
@@ -875,7 +980,6 @@ mod tests {
         };
         let plane = frame.width * frame.height;
         // SAFETY: development has finished.
-        let exposure = unsafe { gpu::floats(&frame.fields.exposure) };
         let density = unsafe { gpu::floats(&frame.fields.density) };
 
         let mut compared = 0;
@@ -883,16 +987,7 @@ mod tests {
         for layer in 0..stock.layer_count() {
             for y in 0..frame.height {
                 for x in 0..frame.width {
-                    let light =
-                        exposure[layer * plane + y * frame.width + x] + frame.fields.glow.sample(layer, x, y);
-                    let slowing = frame.fields.inhibition.sample(layer, x, y);
-                    let site = film::Site {
-                        x: x as u32,
-                        y: y as u32,
-                        layer,
-                        exposure: light,
-                        inhibition: slowing,
-                    };
+                    let site = frame.site(layer, x, y);
                     let cpu = film::develop_pixel(stock, &tables, &development, &site);
                     let gpu = density[layer * plane + y * frame.width + x];
                     compared += 1;
@@ -908,6 +1003,63 @@ mod tests {
             differing * 200 < compared,
             "{differing} of {compared} pixels differ"
         );
+    }
+
+    #[test]
+    fn scatter_weights_sum_to_one_and_are_symmetric() {
+        let stock = stock::by_name("vision3-500t").expect("vision3-500t exists");
+        let weights = scatter_weights(stock, 2.0);
+        let side = (weights.len() / stock.layer_count()).isqrt();
+        assert!(side > 1, "{} weights", weights.len());
+        let squares: Vec<&[f32]> = weights.chunks(side * side).collect();
+        assert_eq!(squares.len(), stock.layer_count());
+        for square in squares {
+            let total: f32 = square.iter().sum();
+            assert!((total - 1.0).abs() < 1e-5, "{total}");
+            for y in 0..side {
+                for x in 0..side {
+                    let here = square[y * side + x];
+                    assert_eq!(here, square[x * side + y]);
+                    assert_eq!(here, square[(side - 1 - y) * side + side - 1 - x]);
+                }
+            }
+        }
+    }
+
+    /// The test scene has one edge, between columns, so the light at a
+    /// pixel is the two levels weighted by how much of its layer's scatter
+    /// falls on each side of the edge.
+    #[test]
+    fn light_scatters_across_an_edge_as_the_weights_say() {
+        let stock = stock::by_name("vision3-500t").expect("vision3-500t exists");
+        let gpu = Gpu::open().expect("open GPU");
+        let scene = test_scene();
+        let mut models = Models::new(Target::Cpu);
+        let frame = develop(&gpu, &mut models, &scene, &settings(stock)).expect("develop");
+        // SAFETY: development has finished.
+        let exposure = unsafe { gpu::floats(&frame.fields.exposure) };
+
+        let weights = scatter_weights(stock, frame.pitch_um);
+        let side = (weights.len() / stock.layer_count()).isqrt();
+        let radius = side / 2;
+        assert!(radius > 0, "the scatter is wider than a pixel");
+        let level = |x: usize| if x < scene.width / 2 { GREY } else { GREY * 16.0 };
+        let row = scene.height / 2;
+        for (layer, square) in weights.chunks(side * side).enumerate() {
+            for x in radius..scene.width - radius {
+                let mut wanted = 0.0;
+                for down in 0..side {
+                    for across in 0..side {
+                        wanted += square[down * side + across] * level(x + across - radius);
+                    }
+                }
+                let scattered = exposure[(layer * scene.height + row) * scene.width + x];
+                assert!(
+                    (scattered / wanted - 1.0).abs() < 1e-4,
+                    "{scattered} in layer {layer} at column {x}, wanted {wanted}"
+                );
+            }
+        }
     }
 
     #[test]
